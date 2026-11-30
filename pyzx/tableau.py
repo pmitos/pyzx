@@ -83,7 +83,7 @@ class CliffordTableau:
 
     @property
     def n_outputs(self) -> int:
-        """Number of output wires, including initialized wires."""
+        """Number of output wires, including initialised wires."""
         return self._n_outputs
 
     @property
@@ -102,7 +102,7 @@ class CliffordTableau:
         For isometries, first complete a symplectic basis and prepend
         ``InitAncilla`` gates preparing extra wires in ket plus. The returned
         ``Circuit.qubits`` counts open inputs. Synthesis uses packed binary
-        arithmetic and does not optimize gate count, depth or connectivity.
+        arithmetic and does not optimise gate count, depth or connectivity.
 
         Reference: Aaronson and Gottesman, Improved Simulation of Stabilizer
         Circuits, Phys. Rev. A 70, 052328 (2004), arXiv:quant-ph/0406196.

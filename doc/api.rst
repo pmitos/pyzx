@@ -38,12 +38,8 @@ Circuit API
 Clifford tableaux
 -----------------
 
-See :doc:`tableaus` for the binary matrix convention and reference circuit
-synthesis, including isometry initializations.
-
-.. automodule:: pyzx.tableau
-   :members: CliffordTableau
-   :member-order: bysource
+.. autoclass:: pyzx.tableau.CliffordTableau
+   :members:
 
 
 Flow finding

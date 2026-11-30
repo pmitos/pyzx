@@ -15,7 +15,7 @@ PyZX
    Optimizing and simplifying circuits <notebooks/simplify>
    graph
    representations
-   tableaus
+   tableaux
    flow
    api
 

@@ -9,7 +9,7 @@ Hence, occasionally changes will be backwards incompatible (although they will a
 ## [Unreleased]
 
 ### Added
-- Binary Clifford tableaux with validation and Aaronson-Gottesman circuit synthesis, including isometry initializations. (by @pmitos)
+- Binary Clifford tableaux with validation and Aaronson-Gottesman circuit synthesis, including isometry initialisations. (by @pmitos)
 - `PauliExponential` circuit gate for Pauli rotations on specified qubits. (by @pmitos)
 
 ### Fixed
