@@ -105,7 +105,8 @@ class CliffordTableau:
         arithmetic and does not optimise gate count, depth or connectivity.
 
         Reference: Aaronson and Gottesman, Improved Simulation of Stabilizer
-        Circuits, Phys. Rev. A 70, 052328 (2004), arXiv:quant-ph/0406196.
+        Circuits, Phys. Rev. A 70, 052328 (2004).
+        https://doi.org/10.1103/PhysRevA.70.052328
         """
         rows = _complete(self._rows, self.n_inputs, self.n_outputs)
         unitary = _synthesise_ag(rows, self.n_outputs)
