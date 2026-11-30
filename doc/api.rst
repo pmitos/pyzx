@@ -38,14 +38,12 @@ Circuit API
 Clifford tableaux
 -----------------
 
-See :doc:`tableaus` for conventions, supported circuit conversions and the
-limitations of the reference synthesis.
+See :doc:`tableaus` for the binary matrix convention and reference circuit
+synthesis, including isometry initializations.
 
 .. automodule:: pyzx.tableau
-   :members: PauliString, CliffordMap, CliffordMapError
+   :members: CliffordTableau
    :member-order: bysource
-
-.. automethod:: pyzx.circuit.PauliExponential.from_pauli_string
 
 
 Flow finding

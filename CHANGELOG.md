@@ -9,7 +9,7 @@ Hence, occasionally changes will be backwards incompatible (although they will a
 ## [Unreleased]
 
 ### Added
-- Signed Pauli strings and Clifford unitary/isometry tableaux, with basic circuit-to-tableau conversion, reference symplectic-elimination synthesis, and `PauliExponential.from_pauli_string` for exponentiating signed tensors. (by @pmitos)
+- Binary Clifford tableaux with validation and Aaronson-Gottesman circuit synthesis, including isometry initializations. (by @pmitos)
 - `PauliExponential` circuit gate for Pauli rotations on specified qubits. (by @pmitos)
 
 ### Fixed
