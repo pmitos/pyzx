@@ -106,7 +106,6 @@ class CliffordTableau:
 
         Reference: Aaronson and Gottesman, Improved Simulation of Stabilizer
         Circuits, Phys. Rev. A 70, 052328 (2004), arXiv:quant-ph/0406196.
-        The elimination order follows Qiskit's ``synth_clifford_ag``.
         """
         rows = _complete(self._rows, self.n_inputs, self.n_outputs)
         unitary = _synthesise_ag(rows, self.n_outputs)
