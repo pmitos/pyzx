@@ -36,7 +36,7 @@ Circuit API
 
 
 Clifford tableaux
-----------------
+-----------------
 
 See :doc:`tableaus` for conventions, supported circuit conversions and the
 limitations of the reference synthesis.
@@ -44,6 +44,8 @@ limitations of the reference synthesis.
 .. automodule:: pyzx.tableau
    :members: PauliString, CliffordMap, CliffordMapError
    :member-order: bysource
+
+.. automethod:: pyzx.circuit.PauliExponential.from_pauli_string
 
 
 Flow finding

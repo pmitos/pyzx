@@ -28,6 +28,32 @@ general-purpose multiplication API for complex Pauli phases.
 ``commutes(other)`` evaluates the binary symplectic commutation condition.
 ``to_matrix(max_qubits=8)`` is an explicitly capped small-instance helper.
 
+Pauli exponentials from signed tensors
+--------------------------------------
+
+``PauliExponential.from_pauli_string(pauli, angle)`` constructs the gate
+``exp(-i*pi*angle*pauli/2)`` from a signed ``PauliString``. It omits identity
+factors, keeps the remaining wire indices in ascending order and absorbs the
+Pauli sign into the angle. Exact and symbolic angles are supported.
+
+.. code-block:: python
+
+    from fractions import Fraction
+    from pyzx import Circuit, PauliString
+    from pyzx.circuit import PauliExponential
+
+    pauli = PauliString(5, 0b00101, 0b01100, -1)  # -XIYZI
+    gate = PauliExponential.from_pauli_string(pauli, Fraction(1, 3))
+    # Equivalent to PauliExponential("XYZ", -Fraction(1, 3), 0, 2, 3).
+    circuit = Circuit(pauli.n_qubits)
+    circuit.add_gate(gate)
+
+The gate stores only its active targets. Use ``Circuit(pauli.n_qubits)`` to
+preserve the full register, including trailing identity wires. Identity-only
+strings, including the empty-register tensor, raise ``ValueError``: their
+exponentials are global scalars, which this gate does not represent.
+The existing axes-and-targets constructor remains available.
+
 Clifford isometry convention
 ----------------------------
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import pyzx as zx
+from pyzx.circuit import PauliExponential
 from pyzx.circuit.gates import InitAncilla, Measurement, Reset
 from pyzx.symbolic import new_var
 from pyzx.tableau import CliffordMap, CliffordMapError, PauliString
@@ -41,6 +42,42 @@ class TestPauliString(unittest.TestCase):
         for limit in [-1, True, 0.5, 1]:
             with self.subTest(limit=limit), self.assertRaises(ValueError):
                 PauliString(2, 0, 0).to_matrix(max_qubits=limit)
+
+
+class TestPauliExponentialFromPauliString(unittest.TestCase):
+    def test_signed_sparse_tensor_and_register_width(self):
+        angle = Fraction(1, 3)
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                pauli = PauliString(5, 0b00101, 0b01100, sign)  # +/-XIYZI
+                gate = PauliExponential.from_pauli_string(pauli, angle)
+                self.assertEqual(gate, PauliExponential("XYZ", sign * angle, 0, 2, 3))
+                circuit = zx.Circuit(pauli.n_qubits)
+                circuit.add_gate(gate)
+                theta = np.pi * float(angle) / 2
+                expected = (np.cos(theta) * np.eye(32)
+                            - 1j * np.sin(theta) * pauli.to_matrix())
+                np.testing.assert_allclose(circuit.to_matrix(), expected, atol=1e-12, rtol=0)
+
+    def test_negative_tensor_with_symbolic_angle(self):
+        angle = new_var("pauli_string_angle", is_bool=False)
+        pauli = PauliString(3, 0b010, 0b010, -1)  # -IYI
+        circuit = zx.Circuit(pauli.n_qubits)
+        circuit.add_gate(PauliExponential.from_pauli_string(pauli, angle))
+        graph = circuit.to_graph().substitute_variables({"pauli_string_angle": Fraction(1, 3)})
+        theta = np.pi / 6
+        expected = np.cos(theta) * np.eye(8) - 1j * np.sin(theta) * pauli.to_matrix()
+        np.testing.assert_allclose(graph.to_matrix(), expected, atol=1e-12, rtol=0)
+
+    def test_support_beyond_64_bits(self):
+        pauli = PauliString(70, 1 | (1 << 69), (1 << 65) | (1 << 69), -1)
+        gate = PauliExponential.from_pauli_string(pauli, -Fraction(3, 7))
+        self.assertEqual(gate, PauliExponential("XZY", Fraction(3, 7), 0, 65, 69))
+
+    def test_identity_only_and_empty_tensors_are_rejected(self):
+        for n, sign in itertools.product((0, 5), (1, -1)):
+            with self.subTest(n=n, sign=sign), self.assertRaisesRegex(ValueError, "nonidentity support"):
+                PauliExponential.from_pauli_string(PauliString(n, 0, 0, sign), Fraction(1, 3))
 
 
 class TestCliffordMap(unittest.TestCase):

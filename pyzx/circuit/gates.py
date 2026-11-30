@@ -32,6 +32,7 @@ from ..utils import (EdgeType, FractionLike, VertexType, assert_phase_real,
 
 if TYPE_CHECKING:
     from . import Circuit
+    from ..tableau import PauliString
 
 # We need this type variable so that the subclasses of Gate return the correct type for functions like copy()
 Tvar = TypeVar('Tvar', bound='Gate')
@@ -970,7 +971,8 @@ class PauliExponential(Gate):
     given by ``targets``. It can be a string or a sequence of single letters.
     Targets must be distinct and nonnegative.
     ``angle`` is :math:`a`, in multiples of :math:`\pi`, and may be
-    symbolic.
+    symbolic. Use :meth:`from_pauli_string` to construct a gate from a
+    signed :class:`~pyzx.tableau.PauliString`.
 
     For an all ``Z`` product, :class:`ParityPhase` and :class:`PhaseGadget`
     include an additional scalar :math:`\exp(i\pi a/2)`. Basic gate
@@ -997,6 +999,33 @@ class PauliExponential(Gate):
         self.pauli = "".join(pauli)
         self.angle = angle
         self.targets = targets
+
+    @classmethod
+    def from_pauli_string(cls, pauli: 'PauliString', angle: FractionLike) -> 'PauliExponential':
+        """Construct an exponential of a signed Hermitian Pauli tensor.
+
+        Identity factors are omitted and the Pauli sign is absorbed into
+        ``angle``. Targets retain their wire indices in ascending order.
+        The gate stores only its support; put it in ``Circuit(pauli.n_qubits)``
+        to preserve the full register, including trailing identity wires.
+
+        :param pauli: Signed Pauli tensor with nonidentity support.
+        :param angle: Rotation angle in multiples of pi; may be symbolic.
+        :raises ValueError: If the tensor is identity-only, including an empty
+            register. Its exponential is a global scalar, which this gate
+            does not represent.
+        """
+        support = pauli.x | pauli.z
+        if not support:
+            raise ValueError("PauliExponential requires a PauliString with nonidentity support.")
+        axes = []
+        targets = []
+        while support:
+            q = (support & -support).bit_length() - 1
+            targets.append(q)
+            axes.append("IXZY"[((pauli.x >> q) & 1) + 2 * ((pauli.z >> q) & 1)])
+            support &= support - 1
+        return cls(axes, pauli.sign * angle, *targets)
 
     def __str__(self) -> str:
         targets = ", ".join(str(target) for target in self.targets)
