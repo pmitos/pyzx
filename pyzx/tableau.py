@@ -1,4 +1,4 @@
-# Copyright (C) 2026 - Piotr Bartosz Mitosek
+# Copyright (C) 2026 - PyZX contributors
 # The Aaronson-Gottesman reduction is adapted from Qiskit,
 # Copyright IBM 2021, 2022, under the Apache License, Version 2.0.
 # Modified to use packed signed rows and PyZX circuits, without Qiskit's
