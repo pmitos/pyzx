@@ -35,6 +35,7 @@ from pyzx.generate import cliffordT
 from pyzx.simplify import *
 from pyzx.simplify import supplementarity_simp, to_clifford_normal_form_graph, copy_simp
 from pyzx import compare_tensors
+from pyzx.extract import extract_circuit
 from pyzx.generate import cliffordT
 from tests import STEANE_X_STABILISER_QASM
 
@@ -385,11 +386,38 @@ class TestSimplify(unittest.TestCase):
                 c2 = Circuit.from_graph(teleport_reduce(g))
                 self.assertTrue(c.verify_equality(c2))
 
+    def test_teleport_reduce_non_clifford_t_phases(self):
+        """Regression test for #586: phase teleportation must keep track of the sign of a
+        non-Clifford phase that was already fused into a Clifford vertex, which only shows up
+        with phases that are not multiples of pi/4."""
+        template = ("OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\n"
+                    "t q[1];\nx q[1];\nt q[0];\nt q[1];\ncx q[0], q[1];\nt q[1];\n"
+                    "h q[0];\ncz q[1], q[0];\nh q[0];\np(PHASE*pi) q[0];\n")
+        for phase in ["1/8", "3/8", "1/3", "1/4"]:
+            with self.subTest(phase=phase):
+                c = qasm(template.replace("PHASE", phase))
+                g = teleport_reduce(c.to_graph())
+                self.assertTrue(compare_tensors(c, g))
+                self.assertTrue(compare_tensors(c, Circuit.from_graph(g)))
+
     def test_to_graph_like_introduce_boundary_vertices(self):
         c = qasm(qasm_5)
         g = c.to_graph()
         to_graph_like(g)
         self.assertTrue(compare_tensors(c,g))
+
+    def test_to_graph_like_keeps_boundary_hadamard_edge(self):
+        # full_reduce leaves input 0 connected to output 0 by a Hadamard edge
+        c = Circuit(2)
+        c.add_gate("HAD", 0)
+        c.add_gate("T", 1)
+        g = c.to_graph()
+        full_reduce(g)
+        to_graph_like(g)
+        self.assertTrue(is_graph_like(g, strict=True))
+        self.assertTrue(compare_tensors(c, g, preserve_scalar=False))
+        c2 = extract_circuit(g.copy())
+        self.assertTrue(compare_tensors(c, c2, preserve_scalar=False))
 
     def test_full_reduce_with_h_box(self):
         """Test that calls to :func:`full_reduce` with a graph containing general H-boxes raises an error.
@@ -649,6 +677,9 @@ class TestSimplify(unittest.TestCase):
         g = c.to_graph()
         full_reduce(g)
 
+        # Ensure measurement outcomes take priority over reset variables
+        g.reduce_symbolic_phases('c[0]', 'c[1]', 'c[2]')
+
         # Collect measurement-outcome vertices by phase label, keeping
         # all matches so duplicate labels can be detected. Filter to
         # ``Poly`` phases since numeric phases (``int``/``Fraction``)
@@ -716,6 +747,9 @@ class TestSimplify(unittest.TestCase):
         """)
         g = c.to_graph()
         full_reduce(g)
+
+        # Ensure measurement outcomes take priority over reset variables
+        g.reduce_symbolic_phases('c[0]', 'c[1]')
 
         # Both c[0] and c[1] must appear in a remaining symbolic phase
         # (possibly XOR-combined in a single Poly, e.g. ``c[0] + c[1]``,
