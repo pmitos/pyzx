@@ -194,14 +194,31 @@ def _adjacency(pattern: _ExtractionGraph) -> tuple[dict[Any, int], list[int]]:
     return positions, adjacency
 
 
-def _output_adjacency(adjacency: list[int], output_positions: list[int]) -> list[int]:
-    """Pack each vertex's output neighbours in output wire order."""
-    columns = [0] * len(adjacency)
-    for j, i in enumerate(output_positions):
-        bit = 1 << j
-        for neighbour in _bits(adjacency[i]):
-            columns[neighbour] |= bit
-    return columns
+def _induced_edge_parities(
+    masks: list[int], positions: dict[Any, int], edges: tuple[tuple[Any, Any], ...],
+) -> int:
+    """Bit j is the parity of the edges induced by correction mask j."""
+    if not masks or not edges:
+        return 0
+
+    n = len(positions)
+    width = (n + 7) // 8
+    rows = np.empty((n, (len(masks) + 7) // 8), dtype=np.uint8)
+    # Transpose with bounded temporary storage. The full transpose stays packed.
+    block_size = 512  # Rotations per block, a multiple of eight.
+    for first in range(0, len(masks), block_size):
+        block = masks[first:first + block_size]
+        data = b"".join(mask.to_bytes(width, "little") for mask in block)
+        cols = np.frombuffer(data, dtype=np.uint8).reshape(len(block), width)
+        bits = np.unpackbits(cols, axis=1, count=n, bitorder="little")
+        packed = np.packbits(bits.T, axis=1, bitorder="little")
+        rows[:, first // 8:first // 8 + packed.shape[1]] = packed
+
+    membership = [int.from_bytes(row, "little") for row in rows]
+    parities = 0
+    for u, v in edges:
+        parities ^= membership[positions[u]] & membership[positions[v]]
+    return parities
 
 
 def _dense_limit(n: int, limit: int) -> None:
@@ -566,9 +583,11 @@ def extract_pauli(
             if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle
         }
     output_positions = [positions[v] for v in pattern.outputs]
-    output_neighbours = []
-    if any(m.label == "XY" and m.angle for m in pattern.measurements.values()):
-        output_neighbours = _output_adjacency(adjacency, output_positions)
+    output_adjacency = [adjacency[i] for i in output_positions]
+    rotation_sources = [v for layer in reversed(layers[1:]) for v in layer
+                        if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle]
+    rotation_masks = [correction_masks[v] for v in rotation_sources]
+    edge_parities = _induced_edge_parities(rotation_masks, positions, pattern.edges)
     y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
     negative_axes = sum(
         1 << positions[v]
@@ -577,25 +596,19 @@ def extract_pauli(
     )
     h_mask = sum(1 << q for q in pattern.output_hadamards)
     rotations: list[tuple[_Row, Fraction, Any]] = []
-    for layer in reversed(layers[1:]):
-        for v in layer:
-            measurement = pattern.measurements[v]
-            if measurement.label != "XY" or measurement.angle == 0:
-                continue
-            s = correction_masks[v]
-            # Simmons (33)--(35): induced edges, pairs of Ys, absorbed negatives.
-            edge_count = z = 0
-            for i in _bits(s):
-                edge_count += (adjacency[i] & s & ((1 << i) - 1)).bit_count()
-                z ^= output_neighbours[i]
-            x = sum(1 << j for j, i in enumerate(output_positions) if s & (1 << i))
-            # On measured vertices, focused flow gives e_v XOR (p(v) intersect Y).
-            measured_odd = (1 << positions[v]) ^ (s & y_mask)
-            y_count = (s & measured_odd).bit_count() + (x & z).bit_count()
-            negatives = ((s | measured_odd) & negative_axes).bit_count()
-            negative = (edge_count + y_count // 2 + negatives) & 1
-            pauli = (x, z, negative)
-            rotations.append((_hadamard(pauli, h_mask), _phase(-measurement.angle), v))
+    for j, (v, s) in enumerate(zip(rotation_sources, rotation_masks)):
+        measurement = pattern.measurements[v]
+        # Only the output rows of the odd neighbourhood are needed here.
+        z = sum(((s & neighbours).bit_count() & 1) << q
+                for q, neighbours in enumerate(output_adjacency))
+        x = sum(1 << q for q, i in enumerate(output_positions) if s & (1 << i))
+        # On measured vertices, focused flow gives e_v XOR (p(v) intersect Y).
+        measured_odd = (1 << positions[v]) ^ (s & y_mask)
+        y_count = (s & measured_odd).bit_count() + (x & z).bit_count()
+        negatives = ((s | measured_odd) & negative_axes).bit_count()
+        # Simmons (33)--(35): induced edges, pairs of Ys, absorbed negatives.
+        negative = ((edge_parities >> j) + y_count // 2 + negatives) & 1
+        rotations.append((_hadamard((x, z, negative), h_mask), _phase(-measurement.angle), v))
     rows = _residual_rows(pattern, positions, adjacency)
     n, m = len(pattern.inputs), len(pattern.outputs)
     for q in pattern.input_hadamards:

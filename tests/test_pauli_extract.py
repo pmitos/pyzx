@@ -17,7 +17,7 @@ from pyzx.flow import PackedFlow, gflow, pauli_flow
 from pyzx.graph.base import BaseGraph
 from pyzx.pauli_extract import (
     PauliCircuit, PauliExtractionError,
-    extract_circuit_pauli, extract_pauli,
+    _induced_edge_parities, extract_circuit_pauli, extract_pauli,
 )
 from pyzx.symbolic import new_var
 from pyzx.tableau import CliffordTableau
@@ -456,6 +456,20 @@ class TestPauliExtract(unittest.TestCase):
                 extract_pauli(graph, flow=PackedFlow(packed.layers, {0: bad}, packed.vertices))
         with self.assertRaisesRegex(PauliExtractionError, "coordinates"):
             extract_pauli(graph, flow=PackedFlow(packed.layers, packed.corrections, (1, 1)))
+
+    def test_batched_induced_edge_parity_across_blocks(self):
+        vertices = tuple(3 * i + 2 for i in range(73))
+        positions = dict(zip(vertices, range(len(vertices))))
+        rng = random.Random(315)
+        edges = tuple((u, v) for u, v in itertools.combinations(vertices, 2) if rng.random() < 0.08)
+        # The final byte, vertex 72, and the 512-rotation block boundary are all used.
+        members = [{v for v in vertices if rng.random() < 0.27} for _ in range(1031)]
+        masks = [sum(1 << positions[v] for v in subset) for subset in members]
+        parities = _induced_edge_parities(masks, positions, edges)
+        expected = [sum(u in subset and v in subset for u, v in edges) % 2 for subset in members]
+        self.assertEqual([(parities >> i) & 1 for i in range(len(members))], expected)
+        self.assertEqual(_induced_edge_parities([], positions, edges), 0)
+        self.assertEqual(_induced_edge_parities(masks, positions, ()), 0)
 
     def test_domain_errors_and_exact_angles(self):
         tiny = Fraction(1, 2**60)
