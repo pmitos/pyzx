@@ -16,10 +16,11 @@ from pyzx.circuit.gates import InitAncilla, Reset
 from pyzx.flow import gflow, pauli_flow
 from pyzx.graph.base import BaseGraph
 from pyzx.pauli_extract import (
-    CliffordMap, PauliCircuit, PauliExtractionError, PauliString,
+    PauliCircuit, PauliExtractionError,
     extract_circuit_pauli, extract_pauli,
 )
 from pyzx.symbolic import new_var
+from pyzx.tableau import CliffordTableau
 from pyzx.utils import EdgeType, VertexType
 
 
@@ -86,12 +87,11 @@ class TestPauliExtract(unittest.TestCase):
                     self.assertEqual(graph.to_json(), original)
 
     def test_negative_pauli_input_measurements(self):
-        for phase, x_image in ((Fraction(1), "-Z"), (Fraction(1, 2), "-Y")):
+        for phase, x_image in ((Fraction(1), [0, 1, 1]), (Fraction(1, 2), [1, 1, 1])):
             with self.subTest(phase=phase):
                 graph = open_graph((phase, 0), ((0, 1),), (0,), (1,))
                 result = extract_pauli(graph)
-                self.assertEqual(tuple(map(str, result.clifford.x_images)), (x_image,))
-                self.assertEqual(tuple(map(str, result.clifford.z_images)), ("+X",))
+                np.testing.assert_array_equal(result.clifford.matrix, [x_image, [1, 0, 0]])
                 self.assertEqual(result.rotations, ())
                 self.assert_same(graph.to_matrix(), result.to_matrix())
 
@@ -124,11 +124,11 @@ class TestPauliExtract(unittest.TestCase):
                     permuted = graph.to_matrix()
                     original = graph.to_json()
                     for extractor in (extract_pauli, extract_circuit_pauli):
-                        with patch.object(CliffordMap, "to_circuit", side_effect=AssertionError("synthesis")), \
+                        with patch.object(CliffordTableau, "to_circuit", side_effect=AssertionError("synthesis")), \
                              patch("pyzx.pauli_extract.np.eye", side_effect=AssertionError("dense arithmetic")):
                             result = extractor(graph)
                         self.assertEqual((result.n_inputs, result.n_outputs), (inputs, outputs))
-                        self.assertEqual(len(result.clifford.stabilizers), extra)
+                        self.assertEqual(result.clifford.matrix.shape, (inputs + outputs, 2 * outputs + 1))
                         self.assert_same(permuted, result.to_matrix())
                         gates = result.to_circuit()
                         self.assertEqual(gates.qubits, inputs)
@@ -143,27 +143,28 @@ class TestPauliExtract(unittest.TestCase):
 
     def test_isometry_tableau_specifies_logical_action_and_output_subspace(self):
         # A signed Bell state has no input images; the stabilizers are essential.
-        bell = CliffordMap((), (), (PauliString(2, 3, 0, -1), PauliString(2, 0, 3)))
+        bell = PauliCircuit(CliffordTableau([[1, 1, 0, 0, 1], [0, 0, 1, 1, 0]]), ())
         self.assert_same(np.array([[1], [0], [0], [-1]]), bell.to_matrix())
         self.assert_same(bell.to_matrix(), bell.to_circuit().to_matrix())
+        np.testing.assert_allclose(bell.to_matrix().conj().T @ bell.to_matrix(), [[1]])
         # Encode |0> -> |00>, |1> -> |11>, with a negative logical-X image.
-        code = CliffordMap((PauliString(2, 3, 0, -1),), (PauliString(2, 0, 1),),
-                           (PauliString(2, 0, 3),))
+        tableau = CliffordTableau([[1, 1, 0, 0, 1], [0, 0, 1, 0, 0], [0, 0, 1, 1, 0]])
+        code = PauliCircuit(tableau, ())
+        self.assertIs(code.clifford, tableau)
         matrix = code.to_matrix()
         self.assert_same(np.array([[1, 0], [0, 0], [0, 0], [0, -1]]), matrix)
         self.assert_same(matrix, code.to_circuit().to_matrix())
-        for image, source in ((code.x_images[0], PauliString(1, 1, 0)),
-                              (code.z_images[0], PauliString(1, 0, 1))):
-            np.testing.assert_allclose(image.to_matrix() @ matrix, matrix @ source.to_matrix(), atol=1e-9)
-        np.testing.assert_allclose(code.stabilizers[0].to_matrix() @ matrix, matrix, atol=1e-9)
-        for bad in (
-            ((), (), (PauliString(1, 0, 0),)),
-            ((), (), (PauliString(2, 1, 0), PauliString(2, 1, 0, -1))),
-            ((), (), (PauliString(2, 1, 0), PauliString(2, 0, 1))),
-            ((PauliString(2, 1, 0),), (PauliString(2, 0, 1),), (PauliString(2, 1, 0),)),
-        ):
-            with self.subTest(bad=bad), self.assertRaises(PauliExtractionError):
-                CliffordMap(*bad)
+        x, z = np.array([[0, 1], [1, 0]]), np.diag([1, -1])
+        for image, source in ((-np.kron(x, x), x), (np.kron(z, np.eye(2)), z)):
+            np.testing.assert_allclose(image @ matrix, matrix @ source, atol=1e-9)
+        np.testing.assert_allclose(np.kron(z, z) @ matrix, matrix, atol=1e-9)
+        np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(2), atol=1e-9)
+        self.assertEqual(code, PauliCircuit(CliffordTableau(tableau.matrix), ()))
+        changed = tableau.matrix
+        changed[0, -1] ^= 1
+        self.assertNotEqual(code, PauliCircuit(CliffordTableau(changed), ()))
+        self.assertNotEqual(code, bell)
+        self.assertNotEqual(code, PauliCircuit(tableau, (), inputs=(42,)))
 
     def test_isometry_qasm_export_preserves_preparation_and_rotations(self):
         # A graph with an X root and an XY leaf implements a YZ effect.
@@ -206,8 +207,10 @@ class TestPauliExtract(unittest.TestCase):
         vertices = tuple(range(70))
         graph = open_graph((0,) * 70, (), (0,), tuple(reversed(vertices)))
         result = extract_pauli(graph)
-        self.assertEqual(len(result.clifford.stabilizers), 69)
-        self.assertEqual(result.clifford.x_images[0], PauliString(70, 1 << 69, 0))
+        self.assertEqual(result.clifford.matrix.shape, (71, 141))
+        expected = np.zeros(141, dtype=np.uint8)
+        expected[69] = 1
+        np.testing.assert_array_equal(result.clifford.matrix[0], expected)
         self.assertEqual(result.to_circuit().qubits, 1)
         self.assertEqual(len(result.to_circuit().to_graph().outputs()), 70)
         with self.assertRaisesRegex(ValueError, "dense verification"):
@@ -263,7 +266,7 @@ class TestPauliExtract(unittest.TestCase):
                 with self.subTest(extractor=extractor.__name__, supplied=flow is not None):
                     with patch.object(zx.PauliCircuit, "to_circuit",
                                       side_effect=AssertionError("implicit gate synthesis")), \
-                         patch.object(CliffordMap, "to_circuit",
+                         patch.object(CliffordTableau, "to_circuit",
                                       side_effect=AssertionError("implicit Clifford synthesis")), \
                          patch.object(PauliExponential, "to_basic_gates",
                                       side_effect=AssertionError("implicit rotation synthesis")), \
@@ -271,6 +274,7 @@ class TestPauliExtract(unittest.TestCase):
                                side_effect=AssertionError("dense arithmetic")):
                         result = extractor(graph, flow=flow)
                     self.assertIsInstance(result, zx.PauliCircuit)
+                    self.assertIs(type(result.clifford), zx.CliffordTableau)
                     self.assertTrue(result.rotations)
                     self.assertTrue(all(type(r) is PauliExponential for r in result.rotations))
                     self.assertTrue(all(set(r.pauli) <= set("XYZ")
@@ -292,11 +296,11 @@ class TestPauliExtract(unittest.TestCase):
                     self.assertEqual(graph.to_json(), original)
 
     def test_pauli_circuit_uses_targeted_exponentials_directly(self):
-        clifford = CliffordMap(
-            tuple(PauliString(4, 1 << q, 0) for q in range(4)),
-            tuple(PauliString(4, 0, 1 << q) for q in range(4)),
-        )
-        signed_paulis = (PauliString(4, 5, 12, -1), PauliString(4, 0, 1))
+        clifford = CliffordTableau(np.column_stack((np.eye(8, dtype=np.uint8), np.zeros(8, dtype=np.uint8))))
+        x = np.array([[0, 1], [1, 0]])
+        y = np.array([[0, -1j], [1j, 0]])
+        z = np.diag([1, -1])
+        signed_paulis = (-np.kron(np.kron(np.kron(x, np.eye(2)), y), z), np.kron(z, np.eye(8)))
         angles = (Fraction(9, 4), Fraction(-1, 3))
         rotations = (PauliExponential("YZX", -angles[0], 2, 3, 0),
                      PauliExponential("Z", angles[1], 0))
@@ -304,10 +308,10 @@ class TestPauliExtract(unittest.TestCase):
         expected = np.eye(16, dtype=complex)
         for pauli, angle in zip(signed_paulis, angles):
             theta = np.pi * float(angle) / 2
-            expected = np.cos(theta) * expected - 1j * np.sin(theta) * pauli.to_matrix() @ expected
+            expected = np.cos(theta) * expected - 1j * np.sin(theta) * pauli @ expected
         with patch.object(PauliExponential, "to_graph", side_effect=AssertionError("graph conversion")), \
              patch.object(PauliExponential, "to_basic_gates", side_effect=AssertionError("gate synthesis")), \
-             patch.object(CliffordMap, "to_circuit", side_effect=AssertionError("Clifford synthesis")):
+             patch.object(CliffordTableau, "to_circuit", side_effect=AssertionError("Clifford synthesis")):
             np.testing.assert_allclose(result.to_matrix(), expected, atol=1e-12)
         shifted = tuple(PauliExponential(r.pauli, r.angle + 4 * 10**100, *r.targets)
                         for r in rotations)
@@ -369,8 +373,11 @@ class TestPauliExtract(unittest.TestCase):
     def test_large_packed_boundaries_without_dense_conversion(self):
         graph = open_graph((0,) * 70, (), tuple(range(70)), tuple(reversed(range(70))))
         result = extract_pauli(graph)
-        self.assertEqual(result.clifford.x_images[0], PauliString(70, 1 << 69, 0))
-        self.assertEqual(result.clifford.z_images[69], PauliString(70, 0, 1))
+        expected = np.zeros(141, dtype=np.uint8)
+        expected[69] = 1
+        np.testing.assert_array_equal(result.clifford.matrix[0], expected)
+        expected[69], expected[70] = 0, 1
+        np.testing.assert_array_equal(result.clifford.matrix[139], expected)
         self.assertEqual(result.to_circuit().qubits, 70)
         with self.assertRaisesRegex(ValueError, "dense verification"):
             result.to_matrix()
@@ -388,6 +395,9 @@ class TestPauliExtract(unittest.TestCase):
         circuit.add_gate("HAD", 0)
         self.assert_same(circuit.to_matrix(), extract_circuit_pauli(graph).to_circuit().to_matrix())
         empty = extract_pauli(Graph())
+        self.assertIs(type(empty.clifford), CliffordTableau)
+        self.assertEqual(empty.clifford.matrix.shape, (0, 1))
+        self.assertEqual(empty.clifford.matrix.dtype, np.uint8)
         np.testing.assert_array_equal(empty.to_matrix(), [[1]])
         self.assertEqual(empty.to_circuit().qubits, 0)
         self.assertEqual(empty.to_circuit().gates, [])
@@ -442,8 +452,6 @@ class TestPauliExtract(unittest.TestCase):
             extract_pauli(no_flow)
         with self.assertRaisesRegex(PauliExtractionError, "at least as many outputs"):
             extract_pauli(open_graph((0, 0), (), (0, 1), (1,)))
-        with self.assertRaisesRegex(PauliExtractionError, "commutation"):
-            CliffordMap((PauliString(1, 1, 0),), (PauliString(1, 1, 0),))
         graph = circuit.to_graph()
         simplify.to_graph_like(graph)
         spider = next(v for v in graph.vertices() if graph.type(v) == VertexType.Z)

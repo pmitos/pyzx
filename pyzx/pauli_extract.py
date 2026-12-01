@@ -25,18 +25,17 @@ from typing import Any, Literal
 import numpy as np
 
 from .circuit import Circuit, PauliExponential
-from .circuit.gates import InitAncilla
 from .flow import gflow, pauli_flow
 from .graph.base import BaseGraph
 from .symbolic import Poly
+from .tableau import CliffordTableau
 from .utils import EdgeType, VertexType
 
-__all__ = ["PauliString", "CliffordMap",
-           "PauliExponential", "PauliCircuit", "PauliExtractionError",
+__all__ = ["PauliExponential", "PauliCircuit", "PauliExtractionError",
            "extract_pauli", "extract_circuit_pauli"]
 
 Flow = tuple[dict[Any, int], dict[Any, set[Any]]]
-_Row = tuple[int, int, int]
+_Row = tuple[int, int, int]  # Packed X support, Z support, negative sign bit.
 
 
 class PauliExtractionError(ValueError):
@@ -205,172 +204,60 @@ def _output_adjacency(adjacency: list[int], output_positions: list[int]) -> list
     return columns
 
 
-@dataclass(frozen=True, slots=True)
-class PauliString:
-    """Hermitian signed Pauli tensor, packed X/Z supports; bit q is wire q."""
-
-    n_qubits: int
-    x: int
-    z: int
-    sign: int = 1
-
-    def __post_init__(self) -> None:
-        if (
-            isinstance(self.n_qubits, bool)
-            or not isinstance(self.n_qubits, int)
-            or self.n_qubits < 0
-        ):
-            raise ValueError("n_qubits must be a nonnegative integer")
-        for value in (self.x, self.z):
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value < (1 << self.n_qubits)
-            ):
-                raise ValueError("Pauli support exceeds the register")
-        if (
-            isinstance(self.sign, bool)
-            or not isinstance(self.sign, int)
-            or self.sign not in (-1, 1)
-        ):
-            raise ValueError("a Hermitian Pauli sign must be +1 or -1")
-
-    def commutes(self, other: PauliString) -> bool:
-        if self.n_qubits != other.n_qubits:
-            raise ValueError("Paulis act on different registers")
-        return not (((self.x & other.z).bit_count() + (self.z & other.x).bit_count()) & 1)
-
-    def __str__(self) -> str:
-        return ("-" if self.sign < 0 else "+") + "".join(
-            "IXZY"[((self.x >> q) & 1) + 2 * ((self.z >> q) & 1)] for q in range(self.n_qubits)
-        )
-
-    def to_matrix(self, *, max_qubits: int = 8) -> np.ndarray:
-        _dense_limit(self.n_qubits, max_qubits)
-        matrices = (
-            np.eye(2),
-            np.array([[0, 1], [1, 0]]),
-            np.diag([1, -1]),
-            np.array([[0, -1j], [1j, 0]]),
-        )
-        result = np.array([[complex(self.sign)]])
-        for q in range(self.n_qubits):
-            result = np.kron(result, matrices[((self.x >> q) & 1) + 2 * ((self.z >> q) & 1)])
-        return result
-
-
 def _dense_limit(n: int, limit: int) -> None:
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0 or n > limit:
         raise ValueError(f"dense verification of {n} qubits exceeds max_qubits={limit}")
 
 
-@dataclass(frozen=True)
-class CliffordMap:
-    """Clifford isometry specified up to global phase, without gate synthesis.
-
-    Logical images obey ``x_images[q] C = C X_q`` and likewise for Z.
-    Independent signed ``stabilizers`` obey ``S C = C`` and specify the
-    output subspace. There is one stabilizer per extra output. With no
-    stabilizers this is the usual unitary Clifford tableau.
-    """
-
-    x_images: tuple[PauliString, ...]
-    z_images: tuple[PauliString, ...]
-    stabilizers: tuple[PauliString, ...] = ()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "x_images", tuple(self.x_images))
-        object.__setattr__(self, "z_images", tuple(self.z_images))
-        object.__setattr__(self, "stabilizers", tuple(self.stabilizers))
-        n, m = self.n_inputs, self.n_outputs
-        if len(self.z_images) != n or any(
-            p.n_qubits != m for p in self.x_images + self.z_images + self.stabilizers
-        ):
-            raise PauliExtractionError("Clifford generator images have incompatible dimensions")
-        for i in range(n):
-            for j in range(n):
-                if (
-                    not self.x_images[i].commutes(self.x_images[j])
-                    or not self.z_images[i].commutes(self.z_images[j])
-                    or self.x_images[i].commutes(self.z_images[j]) != (i != j)
-                ):
-                    raise PauliExtractionError(
-                        "Clifford images violate the Pauli commutation relations"
-                    )
-        basis: dict[int, int] = {}
-        for s in self.stabilizers:
-            if any(not s.commutes(p) for p in self.x_images + self.z_images + self.stabilizers):
-                raise PauliExtractionError("Clifford stabilizers violate the Pauli commutation relations")
-            support = s.x | (s.z << m)
-            while support:
-                pivot = support & -support
-                if pivot not in basis:
-                    basis[pivot] = support
-                    break
-                support ^= basis[pivot]
-            if not support:
-                raise PauliExtractionError("Clifford stabilizers must be independent")
-
-    @property
-    def n_inputs(self) -> int:
-        return len(self.x_images)
-
-    @property
-    def n_outputs(self) -> int:
-        return self.n_inputs + len(self.stabilizers)
-
-    @property
-    def n_qubits(self) -> int:
-        """Size of the output register."""
-        return self.n_outputs
-
-    def to_circuit(self) -> Circuit:
-        """Synthesise a Clifford, preparing extra output wires in ket plus.
-
-        ``Circuit.qubits`` counts the input wires; ``InitAncilla`` gates add
-        wires numbered from ``n_inputs`` to ``n_outputs - 1``.
-        """
-        unitary = _synthesise_clifford(_complete_clifford(self))
-        if not self.stabilizers:
-            return unitary
-        circuit = Circuit(self.n_inputs)
-        circuit.gates.extend(InitAncilla(q) for q in range(self.n_inputs, self.n_outputs))
-        circuit.gates.extend(unitary.gates)
-        return circuit
-
-    def to_matrix(self, *, max_qubits: int = 8) -> np.ndarray:
-        """Small-case verification only; choose an arbitrary global phase."""
-        n = self.n_qubits
-        _dense_limit(n, max_qubits)
-        dim = 1 << n
-        zs = [p.to_matrix(max_qubits=max_qubits) for p in self.z_images + self.stabilizers]
-        xs = [p.to_matrix(max_qubits=max_qubits) for p in self.x_images]
-        for seed in range(dim):
-            zero = np.eye(dim, dtype=complex)[:, seed]
-            for z in zs:
-                zero = (zero + z @ zero) / 2
-            norm = np.linalg.norm(zero)
-            if norm > 1e-10:  # cap 8: a nonzero stabilizer amplitude is >= 1/16
-                zero /= norm
-                break
-        else:
-            raise PauliExtractionError("inconsistent Clifford stabilizers")
-        columns = []
-        for basis in range(1 << self.n_inputs):
-            column = zero.copy()
-            for q, x in enumerate(xs):
-                if basis & (1 << (self.n_inputs - 1 - q)):
-                    column = x @ column
-            columns.append(column)
-        return np.column_stack(columns)
+def _pauli_matrix(row: np.ndarray) -> np.ndarray:
+    """Dense verification of one signed binary row, with wire zero leftmost."""
+    n = len(row) // 2
+    matrices = (
+        np.eye(2),
+        np.array([[0, 1], [1, 0]]),
+        np.diag([1, -1]),
+        np.array([[0, -1j], [1j, 0]]),
+    )
+    result = np.array([[-1 if row[-1] else 1]], dtype=complex)
+    for x, z in zip(row[:n], row[n:2*n]):
+        result = np.kron(result, matrices[int(x) + 2 * int(z)])
+    return result
 
 
-@dataclass(frozen=True)
+def _clifford_matrix(clifford: CliffordTableau, max_qubits: int) -> np.ndarray:
+    """Choose an isometry's global phase directly, without circuit synthesis."""
+    n, m = clifford.n_inputs, clifford.n_outputs
+    _dense_limit(m, max_qubits)
+    dim = 1 << m
+    matrices = [_pauli_matrix(row) for row in clifford.matrix]
+    xs, zs = matrices[:n], matrices[n:]
+    for seed in range(dim):
+        zero = np.eye(dim, dtype=complex)[:, seed]
+        for z in zs:
+            zero = (zero + z @ zero) / 2
+        norm = np.linalg.norm(zero)
+        if norm > 1e-10:
+            zero /= norm
+            break
+    else:
+        raise PauliExtractionError("inconsistent Clifford stabilizers")
+    columns = []
+    for basis in range(1 << n):
+        column = zero.copy()
+        for q, x in enumerate(xs):
+            if basis & (1 << (n - 1 - q)):
+                column = x @ column
+        columns.append(column)
+    return np.column_stack(columns)
+
+
+@dataclass(frozen=True, eq=False)
 class PauliCircuit:
-    """An extracted Clifford map and ordered Pauli exponentials.
+    """An extracted Clifford tableau and ordered Pauli exponentials.
 
     Apply ``clifford`` first, then ``rotations`` in tuple/time order. Extraction
     preserves this representation without constructing elementary gates.
+    ``clifford`` is a :class:`~pyzx.tableau.CliffordTableau`.
     ``rotations`` contains :class:`~pyzx.circuit.PauliExponential` gates.
     ``rotation_vertices`` records their source vertices, with ``None`` for
     output-phase rotations. ``flow_layers`` retains the witness's output-first
@@ -379,7 +266,7 @@ class PauliCircuit:
     prepared in ket plus; no wires beyond the output register are added.
     """
 
-    clifford: CliffordMap
+    clifford: CliffordTableau
     rotations: tuple[PauliExponential, ...]
     inputs: tuple[int, ...] = ()
     outputs: tuple[int, ...] = ()
@@ -398,9 +285,19 @@ class PauliCircuit:
         if any(q >= self.n_qubits for r in self.rotations for q in r.targets):
             raise ValueError("rotation targets exceed the Clifford output register")
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PauliCircuit):
+            return NotImplemented
+        return (
+            np.array_equal(self.clifford.matrix, other.clifford.matrix)
+            and (self.rotations, self.inputs, self.outputs, self.flow_layers, self.rotation_vertices)
+            == (other.rotations, other.inputs, other.outputs, other.flow_layers, other.rotation_vertices)
+        )
+
     @property
     def n_qubits(self) -> int:
-        return self.clifford.n_qubits
+        """Size of the output register."""
+        return self.clifford.n_outputs
 
     @property
     def n_inputs(self) -> int:
@@ -424,20 +321,19 @@ class PauliCircuit:
 
     def to_matrix(self, *, max_qubits: int = 8) -> np.ndarray:
         """Evaluate the Clifford map and Pauli rotations directly as matrices."""
-        result = self.clifford.to_matrix(max_qubits=max_qubits)
+        result = _clifford_matrix(self.clifford, max_qubits)
         for rotation in self.rotations:
             angle = rotation.angle
             if isinstance(angle, Poly):
                 raise ValueError("bind the Pauli exponential angle before matrix conversion")
-            pauli = PauliString(
-                self.n_outputs,
-                sum(1 << q for q, axis in zip(rotation.targets, rotation.pauli) if axis in "XY"),
-                sum(1 << q for q, axis in zip(rotation.targets, rotation.pauli) if axis in "YZ"),
-            )
+            row = np.zeros(2 * self.n_outputs + 1, dtype=np.uint8)
+            for q, axis in zip(rotation.targets, rotation.pauli):
+                row[q] = axis in "XY"
+                row[self.n_outputs + q] = axis in "YZ"
             # The exact exponential has period four in the angle.
             theta = np.pi * float((angle + 2) % 4 - 2) / 2
             result = np.cos(theta) * result - 1j * np.sin(theta) * (
-                pauli.to_matrix(max_qubits=max_qubits) @ result
+                _pauli_matrix(row) @ result
             )
         return result
 
@@ -479,12 +375,12 @@ def _flow_layers(pattern: _ExtractionGraph, flow: Flow) -> tuple[tuple[Any, ...]
     return (pattern.outputs,) + tuple(tuple(groups[d]) for d in sorted(groups))
 
 
-def _residual_clifford(
+def _residual_rows(
     pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
-) -> CliffordMap:
-    """Project the Clifford Choi stabilizers, updating only affected rows."""
+) -> list[_Row]:
+    """Project Choi stabilizers into logical X, logical Z and output rows."""
     g = pattern
-    n, q, m = len(g.vertices), len(g.inputs), len(g.outputs)
+    n, q = len(g.vertices), len(g.inputs)
     input_wire = {v: j for j, v in enumerate(g.inputs)}
     rows: list[_Row] = []
     for v in g.vertices:
@@ -534,7 +430,7 @@ def _residual_clifford(
             rows[j] = x & ~bit, z & ~bit, sign ^ negative
         xs[i] = zs[i] = 0
     rows = [rows[j] for j in _bits(active)]
-    if len(rows) != q + m:
+    if len(rows) != q + len(g.outputs):
         raise PauliExtractionError("residual Choi state has an unexpected rank")
     for col in range(2 * q):
         component, wire = divmod(col, q)
@@ -547,21 +443,18 @@ def _residual_clifford(
             if j != col and rows[j][component] & bit:
                 rows[j] = _multiply(rows[j], rows[col])
 
-    def image(row: _Row) -> PauliString:
-        x = sum(1 << j for j, v in enumerate(g.outputs) if row[0] & (1 << positions[v]))
-        z = sum(1 << j for j, v in enumerate(g.outputs) if row[1] & (1 << positions[v]))
-        return PauliString(m, x, z, -1 if row[2] else 1)
-
-    return CliffordMap(
-        tuple(image(row) for row in rows[:q]), tuple(image(row) for row in rows[q:2 * q]),
-        tuple(image(row) for row in rows[2 * q:]),
-    )
+    return [
+        (sum(1 << j for j, v in enumerate(g.outputs) if x & (1 << positions[v])),
+         sum(1 << j for j, v in enumerate(g.outputs) if z & (1 << positions[v])), negative)
+        for x, z, negative in rows
+    ]
 
 
-def _hadamard(pauli: PauliString, mask: int) -> PauliString:
-    swap = (pauli.x ^ pauli.z) & mask
-    sign = -pauli.sign if (pauli.x & pauli.z & mask).bit_count() & 1 else pauli.sign
-    return PauliString(pauli.n_qubits, pauli.x ^ swap, pauli.z ^ swap, sign)
+def _hadamard(row: _Row, mask: int) -> _Row:
+    x, z, negative = row
+    swap = (x ^ z) & mask
+    negative ^= (x & z & mask).bit_count() & 1
+    return x ^ swap, z ^ swap, negative
 
 
 def extract_pauli(
@@ -627,7 +520,7 @@ def extract_pauli(
         if m.label != "XY" and m.angle == 1
     )
     h_mask = sum(1 << q for q in pattern.output_hadamards)
-    rotations: list[tuple[PauliString, Fraction, Any]] = []
+    rotations: list[tuple[_Row, Fraction, Any]] = []
     for layer in reversed(layers[1:]):
         for v in layer:
             measurement = pattern.measurements[v]
@@ -645,28 +538,33 @@ def extract_pauli(
             y_count = (s & measured_odd).bit_count() + (x & z).bit_count()
             negatives = ((s | measured_odd) & negative_axes).bit_count()
             negative = (edge_count + y_count // 2 + negatives) & 1
-            pauli = PauliString(len(pattern.outputs), x, z, -1 if negative else 1)
+            pauli = (x, z, negative)
             rotations.append((_hadamard(pauli, h_mask), _phase(-measurement.angle), v))
-    clifford = _residual_clifford(pattern, positions, adjacency)
-    xs, zs = list(clifford.x_images), list(clifford.z_images)
+    rows = _residual_rows(pattern, positions, adjacency)
+    n, m = len(pattern.inputs), len(pattern.outputs)
     for q in pattern.input_hadamards:
-        xs[q], zs[q] = zs[q], xs[q]
-    clifford = CliffordMap(
-        tuple(_hadamard(p, h_mask) for p in xs), tuple(_hadamard(p, h_mask) for p in zs),
-        tuple(_hadamard(p, h_mask) for p in clifford.stabilizers),
-    )
+        rows[q], rows[n + q] = rows[n + q], rows[q]
+    rows = [_hadamard(row, h_mask) for row in rows]
+    matrix = np.array([
+        [(x >> q) & 1 for q in range(m)] + [(z >> q) & 1 for q in range(m)] + [negative]
+        for x, z, negative in rows
+    ], dtype=np.uint8).reshape(n + m, 2 * m + 1)
+    try:
+        clifford = CliffordTableau(matrix)
+    except ValueError as exc:
+        raise PauliExtractionError(str(exc)) from exc
     for q, angle in enumerate(pattern.output_phases):
         if angle != 0:
-            pauli = _hadamard(PauliString(len(pattern.outputs), 0, 1 << q), h_mask)
+            pauli = _hadamard((0, 1 << q, 0), h_mask)
             rotations.append((pauli, angle, None))
     gates = []
     rotation_vertices = []
-    for pauli, angle, vertex in rotations:
-        targets = tuple(_bits(pauli.x | pauli.z))
+    for (x, z, negative), angle, vertex in rotations:
+        targets = tuple(_bits(x | z))
         if not targets:
             continue  # Identity rotations contribute only to the omitted global scalar.
-        axes = "".join("IXZY"[((pauli.x >> q) & 1) + 2 * ((pauli.z >> q) & 1)] for q in targets)
-        gates.append(PauliExponential(axes, pauli.sign * angle, *targets))
+        axes = "".join("IXZY"[((x >> q) & 1) + 2 * ((z >> q) & 1)] for q in targets)
+        gates.append(PauliExponential(axes, -angle if negative else angle, *targets))
         rotation_vertices.append(vertex)
     return PauliCircuit(clifford, tuple(gates), pattern.inputs, pattern.outputs, layers,
                         tuple(rotation_vertices))
@@ -684,130 +582,3 @@ def extract_circuit_pauli(
     and witness conventions.
     """
     return extract_pauli(g, flow=flow, infer_pauli=infer_pauli)
-
-
-def _complete_clifford(clifford: CliffordMap) -> CliffordMap:
-    """Complete an isometry to a unitary tableau, only for optional synthesis.
-
-    Extra X images are the output stabilizers, corresponding to ket-plus
-    preparations. Solve all missing Z partners together, then remove their
-    mutual anticommutations by adding earlier stabilizers. The completion
-    outside the image subspace is arbitrary.
-    """
-    if not clifford.stabilizers:
-        return clifford
-    n, m = clifford.n_inputs, clifford.n_outputs
-    xs = clifford.x_images + clifford.stabilizers
-    rows = [p.z | (p.x << m) | (1 << (2 * m + j - n) if j >= n else 0)
-            for j, p in enumerate(xs)]
-    rows.extend(p.z | (p.x << m) for p in clifford.z_images)
-    pivots = []
-    rank = 0
-    for col in range(2 * m):
-        pivot = next((j for j in range(rank, len(rows)) if rows[j] & (1 << col)), None)
-        if pivot is None:
-            continue
-        rows[rank], rows[pivot] = rows[pivot], rows[rank]
-        for j in range(len(rows)):
-            if j != rank and rows[j] & (1 << col):
-                rows[j] ^= rows[rank]
-        pivots.append(col)
-        rank += 1
-    mask = (1 << m) - 1
-    partners: list[PauliString] = []
-    for i in range(m - n):
-        support = sum(1 << col for col, row in zip(pivots, rows) if row & (1 << (2 * m + i)))
-        partner = PauliString(m, support & mask, support >> m)
-        for j, previous in enumerate(partners):
-            if not partner.commutes(previous):
-                s = clifford.stabilizers[j]
-                x, z, sign = _multiply((partner.x, partner.z, int(partner.sign < 0)),
-                                       (s.x, s.z, int(s.sign < 0)))
-                partner = PauliString(m, x, z, -1 if sign else 1)
-        partners.append(partner)
-    return CliffordMap(xs, clifford.z_images + tuple(partners))
-
-
-def _synthesise_clifford(clifford: CliffordMap) -> Circuit:
-    """Reduce signed X/Z images to identity by output Clifford operations.
-
-    For each wire fix its X image, then its Z image. Symplectic commutation
-    ensures later images cannot act on the already fixed wires. Reversing
-    and adjoining the resulting gates gives the original Clifford.
-    """
-    n = clifford.n_qubits
-    rows = [(p.x, p.z, int(p.sign < 0)) for p in clifford.x_images + clifford.z_images]
-    reduction = Circuit(n)
-
-    def apply(name: str, a: int, b: int | None = None, *, adjoint: bool = False) -> None:
-        if b is None:
-            if name == "S":
-                reduction.add_gate(name, a, adjoint=adjoint)
-            else:
-                reduction.add_gate(name, a)
-        else:
-            reduction.add_gate(name, a, b)
-        bit = 1 << a
-        other = 0 if b is None else 1 << b
-        for j, (x, z, negative) in enumerate(rows):
-            xa, za = bool(x & bit), bool(z & bit)
-            if name == "HAD":
-                negative ^= xa and za
-                if xa != za:
-                    x ^= bit
-                    z ^= bit
-            elif name == "S":
-                negative ^= xa and (not za if adjoint else za)
-                if xa:
-                    z ^= bit
-            elif name == "Z":
-                negative ^= xa
-            elif name == "NOT":
-                negative ^= za
-            elif name == "SWAP":
-                if xa != bool(x & other):
-                    x ^= bit | other
-                if za != bool(z & other):
-                    z ^= bit | other
-            elif name == "CNOT":
-                xb, zb = bool(x & other), bool(z & other)
-                negative ^= xa and zb and (xb == za)
-                if xa:
-                    x ^= other
-                if zb:
-                    z ^= bit
-            rows[j] = x, z, int(negative)
-
-    for q in range(n):
-        bit = 1 << q
-        pivot = next(j for j in range(q, n) if (rows[q][0] | rows[q][1]) & (1 << j))
-        if pivot != q:
-            apply("SWAP", q, pivot)
-        for j in range(q, n):
-            mask = 1 << j
-            if rows[q][1] & mask:
-                if rows[q][0] & mask:
-                    apply("S", j, adjoint=True)
-                else:
-                    apply("HAD", j)
-        for j in range(q + 1, n):
-            if rows[q][0] & (1 << j):
-                apply("CNOT", q, j)
-        if rows[q][2]:
-            apply("Z", q)
-        if rows[n + q][0] & bit:
-            apply("HAD", q)
-            apply("S", q)
-            apply("HAD", q)
-        for j in range(q + 1, n):
-            mask = 1 << j
-            if rows[n + q][0] & mask:
-                if rows[n + q][1] & mask:
-                    apply("S", j, adjoint=True)
-                apply("HAD", j)
-        for j in range(q + 1, n):
-            if rows[n + q][1] & (1 << j):
-                apply("CNOT", j, q)
-        if rows[n + q][2]:
-            apply("NOT", q)
-    return reduction.adjoint()

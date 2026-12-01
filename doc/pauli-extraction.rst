@@ -74,13 +74,21 @@ Intermediate representation
     rotations = result.rotations
     assert isinstance(result, zx.PauliCircuit)
 
-The Clifford map stores signed logical Pauli images satisfying ``X'_q C = C X_q``
-and ``Z'_q C = C Z_q``. For a unitary these are the usual ``C X_q C†`` and
-``C Z_q C†``. With more outputs than inputs, ``clifford.stabilizers`` additionally
-contains one independent signed output stabilizer per extra output, satisfying
-``S C = C``. Together these specify the Clifford isometry up to global phase,
-without choosing a unitary completion. ``n_inputs`` and ``n_outputs`` give its
-dimensions; ``n_qubits`` denotes the output register size. A state preparation
+``result.clifford`` is a :class:`~pyzx.tableau.CliffordTableau`, using the
+same representation and synthesis as the standalone :doc:`tableaux` API.
+Its ``matrix`` is a copy of the signed binary tableau, with shape
+``(n_inputs + n_outputs, 2*n_outputs + 1)``. Rows are the logical X images,
+logical Z images, then one independent output stabilizer per extra output.
+Columns are ``[x_0, ..., x_(m-1), z_0, ..., z_(m-1), r]``; ``r=1`` means a
+negative Pauli and ``(x,z)=(1,1)`` means Y. Wire zero is the leftmost tensor
+factor. This binary matrix describes the generators, rather than a dense
+operator.
+
+The logical images satisfy ``X'_q C = C X_q`` and ``Z'_q C = C Z_q``;
+output stabilizers satisfy ``S C = C``. Together they specify the Clifford
+isometry up to global phase, without choosing a unitary completion.
+``clifford.n_inputs`` and ``clifford.n_outputs`` give its dimensions;
+``result.n_qubits`` denotes the output register size. A state preparation
 has no logical images and is specified entirely by its output stabilizers.
 
 Each rotation is a :class:`~pyzx.circuit.PauliExponential` gate representing
@@ -101,9 +109,11 @@ for rotations from output phases. For example, iterate over
 ``zip(result.rotations, result.rotation_vertices)`` to trace each gate.
 ``flow_layers`` is stored output-first, with
 outputs in its first tuple, independently of the numbering in the supplied
-PyZX witness. The capped ``to_matrix()`` methods are verification helpers.
+PyZX witness. The capped ``PauliCircuit.to_matrix()`` is a verification helper.
 ``PauliCircuit.to_matrix()`` constructs the Clifford matrix from its tableau
 and applies each rotation using the sine/cosine formula for a Pauli exponential.
+This verification code remains private to extraction; it does not call
+``CliffordTableau.to_circuit()`` or expand rotations into elementary gates.
 Extraction and gate synthesis do not construct dense matrices.
 
 Optional elementary-gate conversion
@@ -113,7 +123,8 @@ Optional elementary-gate conversion
 
     circuit = result.to_circuit()
 
-This explicit reference conversion synthesises the Clifford map and calls
+This explicit reference conversion calls ``CliffordTableau.to_circuit()``
+for Aaronson-Gottesman synthesis, then calls
 ``to_basic_gates()`` on each Pauli exponential, using local basis changes and
 CNOT ladders.
 For an isometry, it first completes the tableau to a Clifford unitary, with
@@ -159,9 +170,9 @@ that counts edges induced by :math:`p(v)` for the rotation sign.
 
 The packed extraction core uses :math:`O(N^3)` bit work and :math:`O(N^2)`
 stored bits, in addition to the output and exact-angle arithmetic.
-Optional gate synthesis is a separate step: symplectic elimination produces the
-Clifford gates, and local basis changes and CNOT ladders produce the Pauli
-rotations. There is no claim that this strategy reduces gate count or is
+Optional gate synthesis is a separate step: the standalone tableau synthesizer
+produces the Clifford gates, and local basis changes and CNOT ladders produce
+the Pauli rotations. There is no claim that this strategy reduces gate count or is
 uniformly faster than frontier-based extraction.
 
 API

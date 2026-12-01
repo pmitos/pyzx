@@ -15,7 +15,7 @@ Hence, occasionally changes will be backwards incompatible (although they will a
 ### Added
 - Binary Clifford tableaux with validation and Aaronson-Gottesman circuit synthesis, including isometry initialisations. (by @pmitos)
 - `PauliExponential` circuit gate for Pauli rotations on specified qubits. (by @pmitos)
-- Simmons Pauli-flow extraction via `extract_pauli` and `extract_circuit_pauli`, with reusable focused flow witnesses, a Clifford-isometry/Pauli-exponential intermediate representation, and optional synthesis into elementary circuits. Graph-like diagrams support extra outputs and state preparations. Rotations use `PauliExponential` gates, with source vertices recorded in `rotation_vertices`. (by @pmitos)
+- Simmons Pauli-flow extraction via `extract_pauli` and `extract_circuit_pauli`, with reusable focused flow witnesses, a `CliffordTableau`/Pauli-exponential intermediate representation, and optional synthesis into elementary circuits. Graph-like diagrams support extra outputs and state preparations. Rotations use `PauliExponential` gates, with source vertices recorded in `rotation_vertices`. (by @pmitos)
 
 ### Fixed
 - `Circuit.adjoint` now adjoints the inner gate of a `ConditionalGate`, so `if(c==1) s q[0];` becomes `if(c==1) sdg q[0];`. (by @anubhavlal07)
