@@ -25,7 +25,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .circuit import Circuit, PauliExponential
-from .flow import gflow, pauli_flow
+from .flow import PackedFlow, gflow, pauli_flow
 from .graph.base import BaseGraph
 from .symbolic import Poly
 from .tableau import CliffordTableau
@@ -34,7 +34,7 @@ from .utils import EdgeType, VertexType
 __all__ = ["PauliExponential", "PauliCircuit", "PauliExtractionError",
            "extract_pauli", "extract_circuit_pauli"]
 
-Flow = tuple[dict[Any, int], dict[Any, set[Any]]]
+Flow = tuple[dict[Any, int], dict[Any, set[Any]]] | PackedFlow[Any]
 _Row = tuple[int, int, int]  # Packed X support, Z support, negative sign bit.
 
 
@@ -354,9 +354,14 @@ def _multiply(a: _Row, b: _Row) -> _Row:
 
 def _flow_layers(pattern: _ExtractionGraph, flow: Flow) -> tuple[tuple[Any, ...], ...]:
     """Check the witness shape and group vertices in output-first order."""
-    forward, correction_sets = flow
+    if isinstance(flow, PackedFlow):
+        forward = flow.layers
+        correction_vertices = set(flow.corrections)
+    else:
+        forward, correction_sets = flow
+        correction_vertices = set(correction_sets)
     vertices = set(pattern.vertices)
-    if set(forward) != vertices or set(correction_sets) != set(pattern.measurements):
+    if set(forward) != vertices or correction_vertices != pattern.measurements.keys():
         raise PauliExtractionError("flow domains do not match the pattern")
     if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in forward.values()):
         raise PauliExtractionError("flow layers must be nonnegative integers")
@@ -367,12 +372,70 @@ def _flow_layers(pattern: _ExtractionGraph, flow: Flow) -> tuple[tuple[Any, ...]
     if set(groups.pop(0, ())) != set(pattern.outputs):
         raise PauliExtractionError("flow outputs must be exactly layer zero")
     allowed = vertices - set(pattern.inputs)
-    for members in correction_sets.values():
-        if not members:
-            raise PauliExtractionError("correction sets must be nonempty")
-        if not allowed.issuperset(members):
-            raise PauliExtractionError("correction sets contain an input or an unknown vertex")
+    if isinstance(flow, PackedFlow):
+        if len(flow.vertices) != len(vertices) or set(flow.vertices) != vertices:
+            raise PauliExtractionError("packed flow coordinates do not match the pattern")
+        allowed_mask = sum(1 << i for i, v in enumerate(flow.vertices) if v in allowed)
+        for mask in flow.corrections.values():
+            if type(mask) is not int or mask <= 0:
+                raise PauliExtractionError("packed correction sets must be nonempty bit masks")
+            if mask & ~allowed_mask:
+                raise PauliExtractionError("correction sets contain an input or an unknown vertex")
+    else:
+        for members in flow[1].values():
+            if not members:
+                raise PauliExtractionError("correction sets must be nonempty")
+            if not allowed.issuperset(members):
+                raise PauliExtractionError("correction sets contain an input or an unknown vertex")
     return (pattern.outputs,) + tuple(tuple(groups[d]) for d in sorted(groups))
+
+
+def _lift_flow(pattern: _ExtractionGraph, flow: Flow) -> Flow:
+    """Add the corrections for internal boundary normalisation."""
+    added = {v for _, measured, out in pattern.output_copies for v in (measured, out)}
+    original_vertices = set(pattern.vertices) - set(pattern.direct_wires) - added
+    original_measured = set(pattern.measurements) - {measured for _, measured, _ in pattern.output_copies}
+    forward = flow.layers if isinstance(flow, PackedFlow) else flow[0]
+    corrections = flow.corrections if isinstance(flow, PackedFlow) else flow[1]
+    if set(forward) != original_vertices or set(corrections) != original_measured:
+        raise PauliExtractionError("flow domains do not match the pattern")
+    if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in forward.values()):
+        raise PauliExtractionError("flow layers must be nonnegative integers")
+
+    forward = dict(forward)
+    last = max(forward.values(), default=0)
+    forward.update(dict.fromkeys(pattern.direct_wires, last))
+    if pattern.output_copies:
+        forward = {v: d + 1 for v, d in forward.items()}
+        for _, measured, out in pattern.output_copies:
+            forward[measured], forward[out] = last, last + 1
+
+    if isinstance(flow, PackedFlow):
+        if len(flow.vertices) != len(original_vertices) or set(flow.vertices) != original_vertices:
+            raise PauliExtractionError("packed flow coordinates do not match the pattern")
+        limit = 1 << len(flow.vertices)
+        if any(type(mask) is not int or not 0 < mask < limit
+               for mask in flow.corrections.values()):
+            raise PauliExtractionError("invalid packed correction set")
+        # Normalisation only appends vertices, keeping existing bits in place.
+        vertices = flow.vertices + tuple(v for v in pattern.vertices if v not in original_vertices)
+        positions = {v: i for i, v in enumerate(vertices)}
+        packed = dict(flow.corrections)
+        for root, measured, out in pattern.output_copies:
+            root_bit, out_bit = 1 << positions[root], 1 << positions[out]
+            for v, mask in packed.items():
+                if mask & root_bit:
+                    packed[v] = mask | out_bit
+            packed[measured] = out_bit
+        return PackedFlow(forward, packed, vertices)
+
+    sets = {v: set(members) for v, members in flow[1].items()}
+    for root, measured, out in pattern.output_copies:
+        for members in sets.values():
+            if root in members:
+                members.add(out)
+        sets[measured] = {out}
+    return forward, sets
 
 
 def _residual_rows(
@@ -470,7 +533,8 @@ def extract_pauli(
     A graph input must be graph-like and is left unchanged. With ``flow=None``,
     this calls :func:`pyzx.flow.pauli_flow`. A supplied ``flow`` is assumed to
     be a valid, focused, forward ``(layers, corrections)`` witness for the same
-    graph and inferred measurement labels. Only its structure is checked.
+    graph and inferred measurement labels. Both ordinary correction sets and
+    :class:`~pyzx.flow.PackedFlow` are accepted. Only the structure is checked.
     Set ``infer_pauli=False`` to keep all measured spiders as XY and use gflow,
     including when supplying a gflow witness. Grounds, fewer outputs than
     inputs and symbolic phases are rejected. Results omit the global scalar.
@@ -481,34 +545,26 @@ def extract_pauli(
     if len(pattern.inputs) > len(pattern.outputs):
         raise PauliExtractionError("Pauli extraction requires at least as many outputs as inputs")
     if flow is None:
-        flow = pauli_flow(g) if infer_pauli else gflow(g)
+        flow = pauli_flow(g, packed=True) if infer_pauli else gflow(g, packed=True)
         if flow is None:
             raise PauliExtractionError("the graph has no Pauli flow")
     if pattern.direct_wires or pattern.output_copies:
-        forward, old_corrections = flow
-        added = {v for _, measured, out in pattern.output_copies for v in (measured, out)}
-        if (set(forward) != set(pattern.vertices) - set(pattern.direct_wires) - added
-            or set(old_corrections) != set(pattern.measurements) -
-                {measured for _, measured, _ in pattern.output_copies}):
-            raise PauliExtractionError("flow domains do not match the pattern")
-        if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in forward.values()):
-            raise PauliExtractionError("flow layers must be nonnegative integers")
-        forward = dict(forward)
-        last = max(forward.values(), default=0)
-        forward.update(dict.fromkeys(pattern.direct_wires, last))
-        lifted_corrections = {v: set(s) for v, s in old_corrections.items()}
-        if pattern.output_copies:
-            forward = {v: d + 1 for v, d in forward.items()}
-            for root, measured, out in pattern.output_copies:
-                forward[measured], forward[out] = last, last + 1
-                for members in lifted_corrections.values():
-                    if root in members:
-                        members.add(out)
-                lifted_corrections[measured] = {out}
-        flow = forward, lifted_corrections
+        flow = _lift_flow(pattern, flow)
     positions, adjacency = _adjacency(pattern)
     layers = _flow_layers(pattern, flow)
-    _, correction_sets = flow
+    if isinstance(flow, PackedFlow):
+        correction_masks = flow.corrections
+        if flow.vertices != pattern.vertices:
+            # External witnesses may use a different vertex ordering.
+            bits = tuple(1 << positions[v] for v in flow.vertices)
+            correction_masks = {v: sum(bits[i] for i in _bits(mask))
+                                for v, mask in correction_masks.items()}
+    else:
+        correction_masks = {
+            v: sum(1 << positions[w] for w in members)
+            for v, members in flow[1].items()
+            if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle
+        }
     output_positions = [positions[v] for v in pattern.outputs]
     output_neighbours = []
     if any(m.label == "XY" and m.angle for m in pattern.measurements.values()):
@@ -526,7 +582,7 @@ def extract_pauli(
             measurement = pattern.measurements[v]
             if measurement.label != "XY" or measurement.angle == 0:
                 continue
-            s = sum(1 << positions[w] for w in correction_sets[v])
+            s = correction_masks[v]
             # Simmons (33)--(35): induced edges, pairs of Ys, absorbed negatives.
             edge_count = z = 0
             for i in _bits(s):

@@ -13,7 +13,7 @@ import pyzx as zx
 from pyzx import Circuit, Graph, simplify
 from pyzx.circuit import PauliExponential
 from pyzx.circuit.gates import InitAncilla, Reset
-from pyzx.flow import gflow, pauli_flow
+from pyzx.flow import PackedFlow, gflow, pauli_flow
 from pyzx.graph.base import BaseGraph
 from pyzx.pauli_extract import (
     PauliCircuit, PauliExtractionError,
@@ -233,7 +233,9 @@ class TestPauliExtract(unittest.TestCase):
             graph.set_outputs(tuple(reversed(outs)))
             finder = pauli_flow if infer else gflow
             flow = finder(graph)
-            assert flow is not None
+            packed = finder(graph, packed=True)
+            assert flow is not None and packed is not None
+            saved_packed = dict(packed.corrections)
             saved = (dict(flow[0]), {v: set(s) for v, s in flow[1].items()})
             original = graph.to_json()
             expected = graph.to_matrix()
@@ -241,6 +243,8 @@ class TestPauliExtract(unittest.TestCase):
                 with patch("pyzx.pauli_extract.pauli_flow", side_effect=AssertionError("another solve")), \
                      patch("pyzx.pauli_extract.gflow", side_effect=AssertionError("another solve")):
                     result = extract_pauli(graph, flow=flow, infer_pauli=infer)
+                    self.assertEqual(result, extract_pauli(graph, flow=packed, infer_pauli=infer))
+                self.assertEqual(packed.corrections, saved_packed)
                 self.assert_same(expected, result.to_matrix())
                 self.assert_same(expected, result.to_circuit().to_matrix())
                 self.assert_same(expected, extract_pauli(graph, infer_pauli=infer).to_matrix())
@@ -337,7 +341,7 @@ class TestPauliExtract(unittest.TestCase):
         flow = pauli_flow(graph)
         with patch("pyzx.pauli_extract.pauli_flow", wraps=pauli_flow) as finder:
             found_inside = extract_circuit_pauli(graph, flow=None)
-        finder.assert_called_once_with(graph)
+        finder.assert_called_once_with(graph, packed=True)
         with patch("pyzx.pauli_extract.pauli_flow", side_effect=AssertionError("another flow solve")), \
              patch("pyzx.pauli_extract.np.eye", side_effect=AssertionError("dense arithmetic")):
             actual = extract_circuit_pauli(graph, flow=flow)
@@ -439,6 +443,19 @@ class TestPauliExtract(unittest.TestCase):
                     ({0: False, 1: 1}, flow[1])):
             with self.assertRaises(PauliExtractionError):
                 extract_pauli(graph, flow=bad)
+
+    def test_packed_witness_coordinates_and_mask_validation(self):
+        graph = open_graph((Fraction(1, 3), 0), ((0, 1),), (0,), (1,))
+        packed = pauli_flow(graph, packed=True)
+        assert packed is not None
+        self.assertEqual(packed.corrections, {0: 2})
+        reordered = PackedFlow(packed.layers, {0: 1}, tuple(reversed(packed.vertices)))
+        self.assertEqual(extract_pauli(graph, flow=packed), extract_pauli(graph, flow=reordered))
+        for bad in (0, 1, 4, -1, True):
+            with self.subTest(mask=bad), self.assertRaises(PauliExtractionError):
+                extract_pauli(graph, flow=PackedFlow(packed.layers, {0: bad}, packed.vertices))
+        with self.assertRaisesRegex(PauliExtractionError, "coordinates"):
+            extract_pauli(graph, flow=PackedFlow(packed.layers, packed.corrections, (1, 1)))
 
     def test_domain_errors_and_exact_angles(self):
         tiny = Fraction(1, 2**60)

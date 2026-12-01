@@ -15,8 +15,9 @@
 # limitations under the License.
 
 import warnings
-from collections.abc import Mapping
-from typing import Literal, overload
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Generic, Literal, overload
 
 from .graph.base import ET, VT, BaseGraph
 from .linalg import Mat2
@@ -25,7 +26,25 @@ from .utils import phase_is_clifford, phase_is_pauli, vertex_is_zx
 _Measurement = Literal["XY", "X", "Y"]
 _Layers = dict[VT, int]
 _Flow = tuple[_Layers[VT], dict[VT, set[VT]]]
-_Result = _Flow[VT] | _Layers[VT] | None
+_UnpackedResult = _Flow[VT] | _Layers[VT] | None
+
+
+@dataclass(frozen=True, slots=True)
+class PackedFlow(Generic[VT]):
+    """Focused cubic flow with correction sets stored as Python integers.
+
+    ``layers`` has the same numbering as the ordinary flow result. In
+    ``corrections[v]``, bit ``i`` is set exactly when ``vertices[i]`` belongs
+    to the correction set of ``v``. ``vertices`` lists the ZX spiders in
+    graph vertex order, including vertices that cannot be correctors.
+    """
+
+    layers: dict[VT, int]
+    corrections: dict[VT, int]
+    vertices: tuple[VT, ...]
+
+
+_Result = _UnpackedResult[VT] | PackedFlow[VT]
 
 
 @overload
@@ -37,7 +56,8 @@ def gflow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: Literal[False] = False
+    layers_only: Literal[False] = False,
+    packed: Literal[False] = False,
 ) -> _Flow[VT] | None: ...
 
 
@@ -50,7 +70,8 @@ def gflow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: Literal[True]
+    layers_only: Literal[True],
+    packed: Literal[False] = False,
 ) -> _Layers[VT] | None: ...
 
 
@@ -63,7 +84,36 @@ def gflow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: bool
+    layers_only: bool,
+    packed: Literal[False] = False,
+) -> _UnpackedResult[VT]: ...
+
+
+@overload
+def gflow(
+    g: BaseGraph[VT, ET],
+    focus: bool | None = None,
+    reverse: bool = False,
+    pauli: bool = False,
+    *,
+    method: Literal["cubic", "legacy"] = "cubic",
+    include_ground_constraints: bool | None = None,
+    layers_only: Literal[False] = False,
+    packed: Literal[True],
+) -> PackedFlow[VT] | None: ...
+
+
+@overload
+def gflow(
+    g: BaseGraph[VT, ET],
+    focus: bool | None = None,
+    reverse: bool = False,
+    pauli: bool = False,
+    *,
+    method: Literal["cubic", "legacy"] = "cubic",
+    include_ground_constraints: bool | None = None,
+    layers_only: bool = False,
+    packed: bool,
 ) -> _Result[VT]: ...
 
 
@@ -75,7 +125,8 @@ def gflow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: bool = False
+    layers_only: bool = False,
+    packed: bool = False,
 ) -> _Result[VT]:
     r"""Find gflow with every spider interpreted as an XY measurement.
 
@@ -89,8 +140,11 @@ def gflow(
         ground rows in the correction equations when ``True``. Defaults to
         ``False``.
     :param layers_only: Cubic only. Return layers without correction sets.
+    :param packed: Cubic only. Keep correction sets packed in a
+        :class:`PackedFlow`. Cannot be used with ``layers_only``.
     :return: ``(layers, corrections)`` by default, a layer dictionary with
-        ``layers_only=True``, or ``None`` if no flow exists. An empty graph
+        ``layers_only=True``, a :class:`PackedFlow` with ``packed=True``,
+        or ``None`` if no flow exists. An empty graph
         has flow and gives an empty dictionary in layers-only mode.
 
     The cubic finder always returns focused flow. The ground constraints of
@@ -110,8 +164,8 @@ def gflow(
         )
         return pauli_flow(g, focus=focus, reverse=reverse, method=method,
                           include_ground_constraints=include_ground_constraints,
-                          layers_only=layers_only)
-    _check_method_options(method, focus, include_ground_constraints, layers_only)
+                          layers_only=layers_only, packed=packed)
+    _check_method_options(method, focus, include_ground_constraints, layers_only, packed)
     if method == "legacy":
         return _gflow_legacy(g, focus=False if focus is None else focus,
                              reverse=reverse, pauli=False)
@@ -122,7 +176,7 @@ def gflow(
         g, measurements, reverse=reverse,
         include_ground_constraints=(False if include_ground_constraints is None
                                     else include_ground_constraints),
-        layers_only=layers_only,
+        layers_only=layers_only, packed=packed,
     )
 
 
@@ -134,7 +188,8 @@ def pauli_flow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: Literal[False] = False
+    layers_only: Literal[False] = False,
+    packed: Literal[False] = False,
 ) -> _Flow[VT] | None: ...
 
 
@@ -146,8 +201,9 @@ def pauli_flow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: Literal[True]
-) ->_Layers[VT] | None: ...
+    layers_only: Literal[True],
+    packed: Literal[False] = False,
+) -> _Layers[VT] | None: ...
 
 
 @overload
@@ -158,7 +214,34 @@ def pauli_flow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: bool
+    layers_only: bool,
+    packed: Literal[False] = False,
+) -> _UnpackedResult[VT]: ...
+
+
+@overload
+def pauli_flow(
+    g: BaseGraph[VT, ET],
+    focus: bool | None = None,
+    reverse: bool = False,
+    *,
+    method: Literal["cubic", "legacy"] = "cubic",
+    include_ground_constraints: bool | None = None,
+    layers_only: Literal[False] = False,
+    packed: Literal[True],
+) -> PackedFlow[VT] | None: ...
+
+
+@overload
+def pauli_flow(
+    g: BaseGraph[VT, ET],
+    focus: bool | None = None,
+    reverse: bool = False,
+    *,
+    method: Literal["cubic", "legacy"] = "cubic",
+    include_ground_constraints: bool | None = None,
+    layers_only: bool = False,
+    packed: bool,
 ) -> _Result[VT]: ...
 
 
@@ -169,7 +252,8 @@ def pauli_flow(
     *,
     method: Literal["cubic", "legacy"] = "cubic",
     include_ground_constraints: bool | None = None,
-    layers_only: bool = False
+    layers_only: bool = False,
+    packed: bool = False,
 ) -> _Result[VT]:
     r"""Find Pauli flow for XY, X, and Y measurements.
 
@@ -186,8 +270,11 @@ def pauli_flow(
         ground rows in the correction equations when ``True``. Defaults to
         ``False``.
     :param layers_only: Cubic only. Return layers without correction sets.
+    :param packed: Cubic only. Keep correction sets packed in a
+        :class:`PackedFlow`. Cannot be used with ``layers_only``.
     :return: ``(layers, corrections)`` by default, a layer dictionary with
-        ``layers_only=True``, or ``None`` if no flow exists. An empty graph
+        ``layers_only=True``, a :class:`PackedFlow` with ``packed=True``,
+        or ``None`` if no flow exists. An empty graph
         has flow and gives an empty dictionary in layers-only mode.
 
     The cubic finder always returns focused flow. The ground constraints of
@@ -196,7 +283,7 @@ def pauli_flow(
     layers can differ between methods. Reverse mode inverts numbering of
     layers in the partial order.
     """
-    _check_method_options(method, focus, include_ground_constraints, layers_only)
+    _check_method_options(method, focus, include_ground_constraints, layers_only, packed)
     if method == "legacy":
         return _gflow_legacy(g, focus=False if focus is None else focus,
                              reverse=reverse, pauli=True)
@@ -215,7 +302,7 @@ def pauli_flow(
         g, measurements, reverse=reverse,
         include_ground_constraints=(False if include_ground_constraints is None
                                     else include_ground_constraints),
-        layers_only=layers_only,
+        layers_only=layers_only, packed=packed,
     )
 
 
@@ -223,7 +310,8 @@ def _check_method_options(
     method: str,
     focus: bool | None,
     include_ground_constraints: bool | None,
-    layers_only: bool
+    layers_only: bool,
+    packed: bool,
 ) -> None:
     """Validate backend options; None distinguishes omission from False."""
     if method not in ("cubic", "legacy"):
@@ -233,7 +321,11 @@ def _check_method_options(
             "focus is only supported by the legacy finder; "
             "use include_ground_constraints for cubic ground constraints"
         )
+    if packed and layers_only:
+        raise ValueError("packed and layers_only are mutually exclusive")
     if method == "legacy":
+        if packed:
+            raise ValueError("packed is not supported by the legacy finder")
         if include_ground_constraints is not None:
             raise ValueError("include_ground_constraints is only supported by cubic")
         if layers_only:
@@ -246,7 +338,8 @@ def _find_cubic_flow(
     reverse: bool = False,
     *,
     include_ground_constraints: bool = False,
-    layers_only: bool = False
+    layers_only: bool = False,
+    packed: bool = False,
 ) -> _Result[VT]:
     r"""Find focused flow from explicit XY/X/Y assignments.
 
@@ -283,6 +376,11 @@ def _find_cubic_flow(
     row_index = {v: i for i, v in enumerate(rows)}
     columns = [v for v in vertices if v not in inputs]
     column_index = {v: j for j, v in enumerate(columns)}
+    correction_positions: Sequence[int] = range(len(columns))
+    if packed:
+        # Use graph vertex positions so extraction can use the masks as-is.
+        positions = {v: i for i, v in enumerate(vertices)}
+        correction_positions = [positions[v] for v in columns]
     demand = []
     for v in columns:
         bits = 0
@@ -307,11 +405,12 @@ def _find_cubic_flow(
     inserted = set(pending)
     layers = {v: 0 for v in processed}
     corrections: dict[VT, set[VT]] = {}
+    packed_corrections: dict[VT, int] = {}
     depth = 0
     while active:
         for j in pending:
             vector = demand[j]
-            combination = 0 if layers_only else 1 << j
+            combination = 0 if layers_only else 1 << correction_positions[j]
             for pivot, column, coordinates in basis:
                 if vector & pivot:
                     vector ^= column
@@ -335,7 +434,9 @@ def _find_cubic_flow(
         for i in solved:
             v = rows[i]
             layers[v] = depth
-            if not layers_only:
+            if packed:
+                packed_corrections[v] = solutions[i]
+            elif not layers_only:
                 correction = set()
                 bits = solutions[i]
                 while bits:
@@ -350,6 +451,8 @@ def _find_cubic_flow(
         active = [i for i in active if residual[i]]
 
     layers = {v: layer if reverse else depth - layer for v, layer in layers.items()}
+    if packed:
+        return PackedFlow(layers, packed_corrections, tuple(vertices))
     return layers if layers_only else (layers, corrections)
 
 

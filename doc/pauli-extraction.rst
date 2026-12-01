@@ -48,20 +48,23 @@ Reusing a flow witness
 
     from pyzx.flow import pauli_flow
 
-    flow = pauli_flow(g)
+    flow = pauli_flow(g, packed=True)
     if flow is None:
         raise ValueError("No Pauli flow")
     result = zx.extract_pauli(g, flow=flow)
 
 A supplied ``flow`` is assumed to be a valid, focused, forward
-``(layers, corrections)`` witness with correction sets for the same graph and measurement labels. The
-extractor checks its structure and reuses the witness. The caller is responsible for the Pauli-flow conditions,
+witness for the same graph and measurement labels. The extractor accepts either
+:class:`~pyzx.flow.PackedFlow` or the ordinary ``(layers, corrections)`` tuple.
+Packed correction masks from either cubic finder are used directly. The
+extractor checks the witness structure. The caller is responsible for the Pauli-flow conditions,
 including focusing and precedence. Reversed flows and results obtained with
 ``layers_only=True`` are not extraction witnesses.
 
 With ``flow=None`` (the default), the extractor calls
 :func:`pyzx.flow.pauli_flow`. With ``infer_pauli=False`` it calls
-:func:`pyzx.flow.gflow` instead. Also pass ``infer_pauli=False`` when supplying
+:func:`pyzx.flow.gflow` instead. Both calls request ``packed=True``. Also pass
+``infer_pauli=False`` when supplying
 a gflow witness.
 
 Intermediate representation

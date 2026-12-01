@@ -17,6 +17,11 @@ save time when only flow existence or the layers are needed:
     layers = pauli_flow(g, layers_only=True)
     has_flow = layers is not None
 
+``packed=True`` returns a :class:`~pyzx.flow.PackedFlow` with the same layers and
+one integer per correction set. Bit ``i`` refers to ``flow.vertices[i]`` in
+spider order. This option is available for both cubic finders, and cannot be
+combined with ``layers_only=True``. The default still returns sets of vertex IDs.
+
 ``method="legacy"`` is an older, less efficient implementation. The legacy
 implementation additionally supports the ``focus`` argument, which specifies whether the
 returned flow must be focused.

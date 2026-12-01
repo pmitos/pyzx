@@ -22,7 +22,7 @@ from itertools import combinations, permutations, product
 from unittest.mock import patch
 
 from pyzx.circuit import Circuit
-from pyzx.flow import gflow, pauli_flow
+from pyzx.flow import PackedFlow, gflow, pauli_flow
 from pyzx.graph import Graph
 from pyzx.pauliweb import compute_pauli_webs
 from pyzx.utils import EdgeType, VertexType
@@ -193,6 +193,11 @@ class TestGFlow(unittest.TestCase):
             graph = Graph()
             self.assertEqual(finder(graph), ({}, {}))
             self.assertEqual(finder(graph, layers_only=True), {})
+            self.assertEqual(finder(graph, packed=True), PackedFlow({}, {}, ()))
+            with self.assertRaisesRegex(ValueError, "packed.*legacy"):
+                finder(graph, method="legacy", packed=True)
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                finder(graph, layers_only=True, packed=True)
             for focus in (False, True):
                 self.assertEqual(finder(graph, method="legacy", focus=focus), ({}, {}))
                 with self.assertRaisesRegex(ValueError, "focus.*legacy"):
@@ -248,6 +253,12 @@ class TestGFlow(unittest.TestCase):
                 assert_valid_flow(self, graph, result, finder is pauli_flow, reverse)
                 self.assertEqual(before, graph.to_json())
                 self.assertEqual(result, finder(graph, reverse=reverse))
+                packed = finder(graph, reverse=reverse, packed=True)
+                assert result is not None and packed is not None
+                self.assertEqual(packed.vertices, (u, v))
+                decoded = {w: {x for i, x in enumerate(packed.vertices) if mask & (1 << i)}
+                           for w, mask in packed.corrections.items()}
+                self.assertEqual((packed.layers, decoded), result)
 
     def test_pauli_web_integration(self):
         circuit = Circuit(2)
