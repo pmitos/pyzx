@@ -13,7 +13,7 @@ Hence, occasionally changes will be backwards incompatible (although they will a
 - `tensorfy` with a rank-width strategy no longer raises an `OverflowError` or returns 0 when the diagram's scalar or the contracted tensor is outside the float range but their product is not, as can happen for large closed diagrams. The contraction now keeps the power of two in a separate integer, and the scalar is converted the same way, so they are only combined at the end. `preserve_scalar=False` no longer evaluates the scalar at all (#575) (by @gauthamkanagaraj).
 
 ### Added
-- Binary Clifford tableaux with validation and Aaronson-Gottesman circuit synthesis, including isometry initialisations. (by @pmitos)
+- Clifford tableaux and Aaronson-Gottesman circuit synthesis, including isometry initialisations. (by @pmitos)
 - `PauliExponential` circuit gate for Pauli rotations on specified qubits. (by @pmitos)
 - Simmons Pauli-flow extraction via `extract_pauli` and `extract_circuit_pauli`, with reusable focused flow witnesses, a `CliffordTableau`/Pauli-exponential intermediate representation, and optional synthesis into elementary circuits. Graph-like diagrams support extra outputs and state preparations. Rotations use `PauliExponential` gates, with source vertices recorded in `rotation_vertices`. (by @pmitos)
 

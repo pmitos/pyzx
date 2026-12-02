@@ -1,5 +1,3 @@
-"""Essential binary-tableau validation and signed synthesis checks."""
-
 import itertools
 import unittest
 

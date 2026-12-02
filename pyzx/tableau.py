@@ -2,10 +2,10 @@
 # The Aaronson-Gottesman reduction is adapted from Qiskit,
 # Copyright IBM 2021, 2022, under the Apache License, Version 2.0.
 # Modified to use packed signed rows and PyZX circuits, without Qiskit's
-# separate optimal one-qubit synthesis shortcut.
+# one-qubit synthesis shortcut.
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
 
-"""Binary Clifford tableaux, validation and reference circuit synthesis."""
+"""Binary Clifford tableaux and reference circuit synthesis."""
 
 from __future__ import annotations
 
@@ -18,26 +18,27 @@ from .circuit.gates import InitAncilla
 
 __all__ = ["CliffordTableau"]
 
-_Row = tuple[int, int, int]  # Packed X support, Z support, negative sign bit.
+_Row = tuple[int, int, int]  # Packed X support, packed Z support, sign bit.
 
 
 class CliffordTableau:
     """A signed binary tableau for a Clifford unitary or isometry.
 
     An n-input, m-output tableau has shape ``(n + m, 2*m + 1)``. Its rows
-    are the n logical X images, n logical Z images, then m-n independent
-    output stabilizers. Columns are ``[x_0, ..., x_(m-1), z_0, ..., z_(m-1), r]``;
-    r=1 means a negative Hermitian Pauli, and (x,z)=(1,1) means Y.
-    Wire zero is the leftmost tensor factor. The dimensions are inferred
-    from the matrix shape, with 0 <= n <= m.
+    are the n logical X images, n logical Z images, and m-n independent
+    output stabilisers. Columns are
+    ``[x_0, ..., x_(m-1), z_0, ..., z_(m-1), r]``;
+    the sign is ``(-1)^r``. (x,z)=(1,1) stands for Y.
+    Wire zero is the leftmost. The dimensions are inferred from the shape
+    of the matrix with 0 <= n <= m.
 
     Logical images satisfy ``X'_q C = C X_q`` and ``Z'_q C = C Z_q``;
-    output stabilizers satisfy ``S C = C``. These specify C up to global phase.
+    output stabilisers satisfy ``S C = C``. These specify C up to global phase.
     A state preparation has n=0. The empty map has matrix shape ``(0, 1)``.
 
     :param matrix: A two-dimensional matrix of integer or boolean 0/1 entries.
-    :raises ValueError: For invalid dimensions, entries, commutation relations
-        or dependent output stabilizers.
+    :raises ValueError: For invalid dimensions, entries, commutation relations,
+        or dependent output stabilisers.
     """
 
     __slots__ = ("_rows", "_n_outputs")
@@ -49,7 +50,7 @@ class CliffordTableau:
         m = data.shape[1] // 2
         n = data.shape[0] - m
         if not 0 <= n <= m:
-            raise ValueError("tableau dimensions require 0 <= n_inputs <= n_outputs")
+            raise ValueError("tableau dimensions must satisfy 0 <= n_inputs <= n_outputs")
         if data.dtype.kind not in "biu" or np.any((data != 0) & (data != 1)):
             raise ValueError("tableau entries must be integer or boolean 0/1 values")
         rows = tuple(
@@ -61,7 +62,7 @@ class CliffordTableau:
             for j in range(i):
                 paired_logicals = j < n and i == n + j
                 if _commutes(row, rows[j]) == paired_logicals:
-                    raise ValueError("tableau rows violate the Pauli commutation relations")
+                    raise ValueError("tableau rows violate the commutation relations")
         basis: dict[int, int] = {}
         for x, z, _ in rows[2*n:]:
             support = x | (z << m)
@@ -72,23 +73,23 @@ class CliffordTableau:
                     break
                 support ^= basis[pivot]
             if not support:
-                raise ValueError("output stabilizers must be independent")
+                raise ValueError("output stabilisers must be independent")
         self._rows = rows
         self._n_outputs = m
 
     @property
     def n_inputs(self) -> int:
-        """Number of open input wires."""
+        """Number of input wires."""
         return len(self._rows) - self._n_outputs
 
     @property
     def n_outputs(self) -> int:
-        """Number of output wires, including initialised wires."""
+        """Number of output wires."""
         return self._n_outputs
 
     @property
     def matrix(self) -> np.ndarray:
-        """Return a copy of the signed binary tableau as a uint8 array."""
+        """Returns a copy of the signed binary tableau as a uint8 array."""
         m = self.n_outputs
         return np.array([
             [(x >> q) & 1 for q in range(m)]
@@ -97,7 +98,7 @@ class CliffordTableau:
         ], dtype=np.uint8).reshape(len(self._rows), 2*m + 1)
 
     def to_circuit(self) -> Circuit:
-        """Synthesize by Aaronson-Gottesman elimination, up to global phase.
+        """Synthesise by Aaronson-Gottesman elimination, up to global phase.
 
         For isometries, first complete a symplectic basis and prepend
         ``InitAncilla`` gates preparing extra wires in ket plus. The returned
@@ -121,12 +122,12 @@ def _commutes(a: _Row, b: _Row) -> bool:
 
 
 def _complete(rows: tuple[_Row, ...], n: int, m: int) -> list[_Row]:
-    """Extend to a symplectic basis, taking output stabilizers as extra X rows.
+    """Extend to a symplectic basis, taking output stabilisers as extra X rows.
 
-    Solve <X_j,Z_i>=delta_ji and <Z_j,Z_i>=0 for missing Z partners by binary
+    Solve <X_j,Z_i>=delta_ji and <Z_j,Z_i>=0 for missing Z partners with
     Gaussian elimination. Adding earlier extra X rows makes the new partners
-    commute with one another. Their signs are free and chosen positive: only
-    the original logical rows and stabilizers constrain the isometry.
+    commute with one another. Their signs are free and chosen to be positive:
+    only the original logical rows and stabilisers constrain the isometry.
     """
     xs, zs, stabilizers = rows[:n], rows[n:2*n], rows[2*n:]
     if not stabilizers:
@@ -161,7 +162,7 @@ def _complete(rows: tuple[_Row, ...], n: int, m: int) -> list[_Row]:
 
 
 def _conjugate(rows: list[_Row], name: str, a: int, b: int | None = None) -> None:
-    """Apply the signed stabilizer-tableau gate updates."""
+    """Apply the signed stabiliser-tableau gate updates."""
     bit, other = 1 << a, 0 if b is None else 1 << b
     for j, (x, z, r) in enumerate(rows):
         xa, za = bool(x & bit), bool(z & bit)
@@ -213,7 +214,7 @@ def _synthesise_ag(rows: list[_Row], n: int) -> Circuit:
 
     for q in range(n):
         bit = 1 << q
-        # Expose an X pivot, preferring an existing X component.
+        # X pivot
         if not rows[q][0] & bit:
             pivot = next((j for j in range(q+1, n) if rows[q][0] & (1 << j)), None)
             if pivot is not None:
@@ -223,7 +224,7 @@ def _synthesise_ag(rows: list[_Row], n: int) -> Circuit:
                 apply("HAD", pivot)
                 if pivot != q:
                     apply("SWAP", pivot, q)
-        # Clear the rest of the X image: X components, then Z components.
+        # Clears the rest of the X image (X components and then Z components).
         for j in range(q+1, n):
             if rows[q][0] & (1 << j):
                 apply("CNOT", q, j)
@@ -234,7 +235,7 @@ def _synthesise_ag(rows: list[_Row], n: int) -> Circuit:
                 if rows[q][1] & (1 << j):
                     apply("CNOT", j, q)
             apply("S", q)
-        # Clear the rest of the Z image: Z components, then X components.
+        # Clears the rest of the Z image (Z components and then X components).
         for j in range(q+1, n):
             if rows[n+q][1] & (1 << j):
                 apply("CNOT", j, q)
@@ -246,7 +247,7 @@ def _synthesise_ag(rows: list[_Row], n: int) -> Circuit:
             if rows[n+q][1] & bit:
                 apply("S", q)
             apply("HAD", q)
-    # A binary identity tableau may still have nonzero Pauli sign bits.
+    # At this point, only signs remain.
     for q in range(n):
         if rows[q][2]:
             apply("Z", q)
