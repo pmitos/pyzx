@@ -168,11 +168,12 @@ extended to account for the added vertices.
 Focused flow determines the measured part of :math:`\operatorname{Odd}(p(v))` as
 :math:`\{v\} \mathbin{\triangle} (p(v) \cap Y_{\rm meas})`, where
 :math:`Y_{\rm meas}` is the set of Y-measured vertices. The extractor computes
-the output part with one packed parity test per output. To compute the
-induced-edge contribution to the signs, it transposes the relevant correction
-masks into one packed rotation-membership vector per vertex. It ANDs the two
-endpoint vectors for each edge and XORs the results. Each edge thus contributes
-simultaneously to all correction sets that contain both its endpoints.
+the output part from the same transpose used to compute the induced-edge signs.
+The transpose has one packed rotation-membership vector per vertex. Each edge
+contributes to the sign of every correction set containing both endpoints, by
+ANDing its endpoint vectors and XORing the results. Each output's X support
+comes from its own membership vector. Its Z support comes from XORing the
+membership vectors of its neighbours.
 
 The packed extraction core uses :math:`O(N^3)` bit work and :math:`O(N^2)`
 stored bits, in addition to the output and exact-angle arithmetic.

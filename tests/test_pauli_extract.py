@@ -17,7 +17,7 @@ from pyzx.flow import PackedFlow, gflow, pauli_flow
 from pyzx.graph.base import BaseGraph
 from pyzx.pauli_extract import (
     PauliCircuit, PauliExtractionError,
-    _induced_edge_parities, extract_circuit_pauli, extract_pauli,
+    _rotation_supports, extract_circuit_pauli, extract_pauli,
 )
 from pyzx.symbolic import new_var
 from pyzx.tableau import CliffordTableau
@@ -457,7 +457,7 @@ class TestPauliExtract(unittest.TestCase):
         with self.assertRaisesRegex(PauliExtractionError, "coordinates"):
             extract_pauli(graph, flow=PackedFlow(packed.layers, packed.corrections, (1, 1)))
 
-    def test_batched_induced_edge_parity_across_blocks(self):
+    def test_batched_rotation_supports_and_edge_parity_across_blocks(self):
         vertices = tuple(3 * i + 2 for i in range(73))
         positions = dict(zip(vertices, range(len(vertices))))
         rng = random.Random(315)
@@ -465,11 +465,24 @@ class TestPauliExtract(unittest.TestCase):
         # The final byte, vertex 72, and the 512-rotation block boundary are all used.
         members = [{v for v in vertices if rng.random() < 0.27} for _ in range(1031)]
         masks = [sum(1 << positions[v] for v in subset) for subset in members]
-        parities = _induced_edge_parities(masks, positions, edges)
+        neighbours = {v: set() for v in vertices}
+        for u, v in edges:
+            neighbours[u].add(v)
+            neighbours[v].add(u)
+        adjacency = [sum(1 << positions[u] for u in neighbours[v]) for v in vertices]
+        outputs = vertices[::-8]  # Includes the last packed bit and spans two bytes.
+        output_positions = [positions[v] for v in outputs]
+        parities, supports = _rotation_supports(masks, positions, edges, output_positions, adjacency)
         expected = [sum(u in subset and v in subset for u, v in edges) % 2 for subset in members]
         self.assertEqual([(parities >> i) & 1 for i in range(len(members))], expected)
-        self.assertEqual(_induced_edge_parities([], positions, edges), 0)
-        self.assertEqual(_induced_edge_parities(masks, positions, ()), 0)
+        for subset, (x, z) in zip(members, supports, strict=True):
+            self.assertEqual([bool(x & (1 << q)) for q in range(len(outputs))],
+                             [v in subset for v in outputs])
+            self.assertEqual([(z >> q) & 1 for q in range(len(outputs))],
+                             [len(subset & neighbours[v]) % 2 for v in outputs])
+        self.assertEqual(_rotation_supports([], positions, edges, output_positions, adjacency), (0, []))
+        self.assertEqual(_rotation_supports(masks, positions, (), output_positions, [0] * len(vertices)),
+                         (0, [(x, 0) for x, _ in supports]))
 
     def test_domain_errors_and_exact_angles(self):
         tiny = Fraction(1, 2**60)

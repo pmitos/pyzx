@@ -194,12 +194,13 @@ def _adjacency(pattern: _ExtractionGraph) -> tuple[dict[Any, int], list[int]]:
     return positions, adjacency
 
 
-def _induced_edge_parities(
+def _rotation_supports(
     masks: list[int], positions: dict[Any, int], edges: tuple[tuple[Any, Any], ...],
-) -> int:
-    """Bit j is the parity of the edges induced by correction mask j."""
-    if not masks or not edges:
-        return 0
+    outputs: list[int], adjacency: list[int],
+) -> tuple[int, list[tuple[int, int]]]:
+    """Batch the induced-edge parities and output X/Z supports of the masks."""
+    if not masks:
+        return 0, []
 
     n = len(positions)
     width = (n + 7) // 8
@@ -218,7 +219,26 @@ def _induced_edge_parities(
     parities = 0
     for u, v in edges:
         parities ^= membership[positions[u]] & membership[positions[v]]
-    return parities
+    if not outputs:
+        return parities, [(0, 0)] * len(masks)
+
+    # Keep one bit per rotation while computing the two supports on each output.
+    # X is the output's own membership row, and Z is the XOR of its neighbours.
+    z_rows = []
+    for i in outputs:
+        z = 0
+        for neighbour in _bits(adjacency[i]):
+            z ^= membership[neighbour]
+        z_rows.append(z)
+    rotation_bytes = rows.shape[1]
+    z_data = b"".join(z.to_bytes(rotation_bytes, "little") for z in z_rows)
+    z_bytes = np.frombuffer(z_data, dtype=np.uint8).reshape(len(outputs), rotation_bytes)
+    output_rows = np.stack((rows[outputs], z_bytes))
+    output_bits = np.unpackbits(output_rows, axis=2, count=len(masks), bitorder="little")
+    packed_supports = np.packbits(output_bits.transpose(2, 0, 1), axis=2, bitorder="little")
+    supports = [(int.from_bytes(x, "little"), int.from_bytes(z, "little"))
+                for x, z in packed_supports]
+    return parities, supports
 
 
 def _dense_limit(n: int, limit: int) -> None:
@@ -583,11 +603,12 @@ def extract_pauli(
             if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle
         }
     output_positions = [positions[v] for v in pattern.outputs]
-    output_adjacency = [adjacency[i] for i in output_positions]
     rotation_sources = [v for layer in reversed(layers[1:]) for v in layer
                         if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle]
     rotation_masks = [correction_masks[v] for v in rotation_sources]
-    edge_parities = _induced_edge_parities(rotation_masks, positions, pattern.edges)
+    edge_parities, output_supports = _rotation_supports(
+        rotation_masks, positions, pattern.edges, output_positions, adjacency,
+    )
     y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
     negative_axes = sum(
         1 << positions[v]
@@ -596,12 +617,8 @@ def extract_pauli(
     )
     h_mask = sum(1 << q for q in pattern.output_hadamards)
     rotations: list[tuple[_Row, Fraction, Any]] = []
-    for j, (v, s) in enumerate(zip(rotation_sources, rotation_masks)):
+    for j, (v, s, (x, z)) in enumerate(zip(rotation_sources, rotation_masks, output_supports)):
         measurement = pattern.measurements[v]
-        # Only the output rows of the odd neighbourhood are needed here.
-        z = sum(((s & neighbours).bit_count() & 1) << q
-                for q, neighbours in enumerate(output_adjacency))
-        x = sum(1 << q for q, i in enumerate(output_positions) if s & (1 << i))
         # On measured vertices, focused flow gives e_v XOR (p(v) intersect Y).
         measured_odd = (1 << positions[v]) ^ (s & y_mask)
         y_count = (s & measured_odd).bit_count() + (x & z).bit_count()
