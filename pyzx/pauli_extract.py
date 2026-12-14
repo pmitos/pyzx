@@ -7,8 +7,9 @@ Lemma C.2 gives output Pauli strings for the planar rotations. Theorem C.12
 separates those rotations from a residual Clifford map. We use the same
 focused corrections to obtain both, focusing singletons for virtual input
 extensions and free stabilizers. A supplied witness must be valid focused flow.
-Both extraction entry points return a PauliCircuit; elementary-gate synthesis
-is an explicit, optional conversion through PauliCircuit.to_circuit().
+The focused sets, signed stabilizers and residual tableau can also be
+requested separately. Elementary-gate synthesis is an explicit, optional
+conversion through PauliCircuit.to_circuit().
 
 Extraction does not construct dense matrices. The domain includes Clifford
 isometries, rational angles and no discarded qubits. Results agree
@@ -26,13 +27,14 @@ import numpy as np
 
 from .circuit import Circuit, PauliExponential
 from .flow import PackedFlow, gflow, pauli_flow
-from .graph.base import BaseGraph
+from .graph.base import ET, VT, BaseGraph
 from .symbolic import Poly
 from .tableau import CliffordTableau
 from .utils import EdgeType, VertexType
 
 __all__ = ["PauliExponential", "PauliCircuit", "PauliExtractionError",
-           "extract_pauli", "extract_circuit_pauli"]
+           "extract_pauli", "extract_circuit_pauli", "focused_sets",
+           "extract_stabilizers", "extract_clifford"]
 
 Flow = tuple[dict[Any, int], dict[Any, set[Any]]] | PackedFlow[Any]
 _Row = tuple[int, int, int]  # Packed X support, Z support, negative sign bit.
@@ -534,67 +536,175 @@ def _free_coordinates(non_inputs: int, corrections: dict[Any, int]) -> int:
     return non_inputs & ~sum(basis)
 
 
-def _tableau_masks(
-    pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
-    corrections: dict[Any, int], y_mask: int,
-) -> list[int]:
-    """Return graph generator sets for logical X, logical Z and free stabilizers."""
-    measured = sum(1 << positions[v] for v in pattern.measurements)
-
-    def focus_singleton(i: int) -> int:
-        # The demand of {i} is its measured neighbours, plus i for a Y
-        # measurement. XOR the corresponding columns of C to cancel it.
-        singleton = 1 << i
-        demand = (adjacency[i] & measured) ^ (singleton & y_mask)
-        result = singleton
-        for j in _bits(demand):
-            result ^= corrections[pattern.vertices[j]]
-        return result
-
-    # Simmons C.3-C.5: the virtual input's initial corrector is {i}.
-    # The original input corrects its own Z, or passes Z straight through
-    # to an output (handled after restricting the strings to the outputs).
-    xs = [focus_singleton(positions[v]) for v in pattern.inputs]
-    zs = [corrections.get(v, 0) for v in pattern.inputs]
-    if len(pattern.inputs) == len(pattern.outputs):
-        return xs + zs
-
-    # On non-inputs focusing is I + CM, the projection onto ker M along
-    # im C. Projecting a complement of im C gives a basis of focused sets.
-    inputs = sum(1 << positions[v] for v in pattern.inputs)
-    non_inputs = ((1 << len(pattern.vertices)) - 1) & ~inputs
-    free = _free_coordinates(non_inputs, corrections)
-    return xs + zs + [focus_singleton(i) for i in _bits(free)]
-
-
-def _extraction_strings(
-    pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
-    masks: list[int], y_mask: int,
-) -> list[_Row]:
-    """Compute signed output strings for tableau generators and rotations together."""
-    outputs = [positions[v] for v in pattern.outputs]
-    edge_parities, supports = _pauli_supports(masks, positions, pattern.edges, outputs, adjacency)
-    negative_axes = sum(
-        1 << positions[v] for v, m in pattern.measurements.items()
-        if m.label != "XY" and m.angle == 1
-    )
-    rows = []
-    for j, (s, (x, z)) in enumerate(zip(masks, supports)):
-        # Simmons (33)-(35). On measured sites the local factors are X or Y
-        # exactly on s. A rotation or logical Z target carries a bare Z:
-        # it is outside s and is never absorbed, even for a negative input.
-        y_count = (s & y_mask).bit_count() + (x & z).bit_count()
-        negatives = (s & negative_axes).bit_count()
-        negative = ((edge_parities >> j) + y_count // 2 + negatives) & 1
-        rows.append((x, z, negative))
-    return rows
-
-
 def _hadamard(row: _Row, mask: int) -> _Row:
     x, z, negative = row
     swap = (x ^ z) & mask
     negative ^= (x & z & mask).bit_count() & 1
     return x ^ swap, z ^ swap, negative
+
+
+def _signed_matrix(rows: list[_Row], width: int, h_mask: int) -> np.ndarray:
+    """Apply output Hadamards and unpack rows in signed tableau order."""
+    transformed = (_hadamard(row, h_mask) for row in rows)
+    return np.array([
+        [(x >> q) & 1 for q in range(width)] + [(z >> q) & 1 for q in range(width)] + [negative]
+        for x, z, negative in transformed
+    ], dtype=np.uint8).reshape(len(rows), 2 * width + 1)
+
+
+class _FocusedFlow:
+    """Focused corrections and graph data in a common packed coordinate system."""
+
+    def __init__(self, g: BaseGraph, flow: Flow | None, infer_pauli: bool) -> None:
+        if not isinstance(g, BaseGraph):
+            raise TypeError("Pauli extraction expects a PyZX graph")
+        pattern = _ExtractionGraph.from_graph(g, infer_pauli=infer_pauli)
+        if len(pattern.inputs) > len(pattern.outputs):
+            raise PauliExtractionError("Pauli extraction requires at least as many outputs as inputs")
+        if flow is None:
+            flow = pauli_flow(g, packed=True) if infer_pauli else gflow(g, packed=True)
+            if flow is None:
+                raise PauliExtractionError("the graph has no Pauli flow")
+        if pattern.direct_wires or pattern.output_copies:
+            flow = _lift_flow(pattern, flow)
+        self.pattern = pattern
+        self.layers = _flow_layers(pattern, flow)
+        positions, self.adjacency = _adjacency(pattern)
+        self.positions = positions
+        if isinstance(flow, PackedFlow):
+            correction_masks = flow.corrections
+            if flow.vertices != pattern.vertices:
+                # External witnesses may use a different vertex ordering.
+                bits = tuple(1 << positions[v] for v in flow.vertices)
+                correction_masks = {v: sum(bits[i] for i in _bits(mask))
+                                    for v, mask in correction_masks.items()}
+        else:
+            correction_masks = {
+                v: sum(1 << positions[w] for w in members)
+                for v, members in flow[1].items()
+            }
+        self.corrections = correction_masks
+        self.y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
+        self.measured = sum(1 << positions[v] for v in pattern.measurements)
+        self.h_mask = sum(1 << q for q in pattern.output_hadamards)
+
+    def focus_singleton(self, i: int) -> int:
+        # The demand of {i} is its measured neighbours, plus i for a Y
+        # measurement. XOR the corresponding columns of C to cancel it.
+        singleton = 1 << i
+        demand = (self.adjacency[i] & self.measured) ^ (singleton & self.y_mask)
+        result = singleton
+        for j in _bits(demand):
+            result ^= self.corrections[self.pattern.vertices[j]]
+        return result
+
+    def focused_masks(self) -> list[int]:
+        # On non-inputs focusing is I + CM, the projection onto ker M along
+        # im C. Projecting a complement of im C gives a basis of focused sets.
+        if len(self.pattern.inputs) == len(self.pattern.outputs):
+            return []
+        inputs = sum(1 << self.positions[v] for v in self.pattern.inputs)
+        non_inputs = ((1 << len(self.pattern.vertices)) - 1) & ~inputs
+        free = _free_coordinates(non_inputs, self.corrections)
+        return [self.focus_singleton(i) for i in _bits(free)]
+
+    def tableau_masks(self) -> list[int]:
+        # Simmons C.3-C.5: the virtual input's initial corrector is {i}.
+        # Unmeasured inputs pass Z through to the output in tableau().
+        xs = [self.focus_singleton(self.positions[v]) for v in self.pattern.inputs]
+        zs = [self.corrections.get(v, 0) for v in self.pattern.inputs]
+        return xs + zs + self.focused_masks()
+
+    def extraction_strings(self, masks: list[int]) -> list[_Row]:
+        """Compute signed output strings for the requested generators in one batch."""
+        if not masks:
+            return []
+        pattern, positions = self.pattern, self.positions
+        outputs = [positions[v] for v in pattern.outputs]
+        edge_parities, supports = _pauli_supports(masks, positions, pattern.edges, outputs, self.adjacency)
+        negative_axes = sum(
+            1 << positions[v] for v, m in pattern.measurements.items()
+            if m.label != "XY" and m.angle == 1
+        )
+        rows = []
+        for j, (s, (x, z)) in enumerate(zip(masks, supports)):
+            # Simmons (33)-(35). On measured sites the local factors are X or Y
+            # exactly on s. A rotation or logical Z target carries a bare Z:
+            # it is outside s and is never absorbed, even for a negative input.
+            y_count = (s & self.y_mask).bit_count() + (x & z).bit_count()
+            negatives = (s & negative_axes).bit_count()
+            negative = ((edge_parities >> j) + y_count // 2 + negatives) & 1
+            rows.append((x, z, negative))
+        return rows
+
+    def tableau(self, rows: list[_Row]) -> CliffordTableau:
+        """Finish the logical rows at the boundaries and include the free stabilizers."""
+        n = len(self.pattern.inputs)
+        output_wire = {v: j for j, v in enumerate(self.pattern.outputs)}
+        for q, v in enumerate(self.pattern.inputs):
+            if v in output_wire:
+                rows[n + q] = (0, 1 << output_wire[v], 0)
+        for q in self.pattern.input_hadamards:
+            rows[q], rows[n + q] = rows[n + q], rows[q]
+        matrix = _signed_matrix(rows, len(self.pattern.outputs), self.h_mask)
+        try:
+            return CliffordTableau(matrix)
+        except ValueError as exc:
+            raise PauliExtractionError(str(exc)) from exc
+
+
+def focused_sets(
+    g: BaseGraph[VT, ET], *, flow: Flow | None = None,
+    infer_pauli: bool = True,
+) -> tuple[frozenset[VT], ...]:
+    """Return a basis of the flow-demand kernel on the original non-input spiders.
+
+    Each set is a generator under symmetric difference. A spider shared by
+    several output wires counts once. No logical rows or signs are computed.
+    Graph and witness conventions are those of :func:`extract_pauli`.
+    """
+    data = _FocusedFlow(g, flow, infer_pauli)
+    # Splitting an output adds one free singleton per copy. Restriction to
+    # original vertices drops those singletons and undoes the lifted corrections.
+    added = {v for _, measured, out in data.pattern.output_copies for v in (measured, out)}
+    basis = []
+    for mask in data.focused_masks():
+        members = frozenset(data.pattern.vertices[i] for i in _bits(mask)) - added
+        if members:
+            basis.append(members)
+    return tuple(basis)
+
+
+def extract_stabilizers(
+    g: BaseGraph, *, flow: Flow | None = None,
+    infer_pauli: bool = True,
+) -> np.ndarray:
+    """Return the signed output stabilizers of the residual Clifford isometry.
+
+    For n inputs and m outputs the uint8 matrix has shape (m-n, 2*m+1),
+    with X bits, Z bits and a negative sign bit as in
+    :class:`~pyzx.tableau.CliffordTableau`.
+    These are the last m-n rows of :func:`extract_clifford`. Logical rows
+    and rotations are skipped. See :func:`extract_pauli` for witness conventions.
+    """
+    data = _FocusedFlow(g, flow, infer_pauli)
+    rows = data.extraction_strings(data.focused_masks())
+    return _signed_matrix(rows, len(data.pattern.outputs), data.h_mask)
+
+
+def extract_clifford(
+    g: BaseGraph, *, flow: Flow | None = None,
+    infer_pauli: bool = True,
+) -> CliffordTableau:
+    """Return the residual Clifford tableau without constructing rotations.
+
+    Equivalent to ``extract_pauli(g, ...).clifford``. Measured XY angles are
+    set to zero and signed Pauli measurements are retained. Output spider
+    phases remain separate rotations even at Clifford angles. See
+    :func:`extract_pauli` for graph and witness conventions.
+    """
+    data = _FocusedFlow(g, flow, infer_pauli)
+    return data.tableau(data.extraction_strings(data.tableau_masks()))
 
 
 def extract_pauli(
@@ -616,58 +726,17 @@ def extract_pauli(
     including when supplying a gflow witness. Grounds, fewer outputs than
     inputs and symbolic phases are rejected. Results omit the global scalar.
     """
-    if not isinstance(g, BaseGraph):
-        raise TypeError("extract_pauli expects a PyZX graph")
-    pattern = _ExtractionGraph.from_graph(g, infer_pauli=infer_pauli)
-    if len(pattern.inputs) > len(pattern.outputs):
-        raise PauliExtractionError("Pauli extraction requires at least as many outputs as inputs")
-    if flow is None:
-        flow = pauli_flow(g, packed=True) if infer_pauli else gflow(g, packed=True)
-        if flow is None:
-            raise PauliExtractionError("the graph has no Pauli flow")
-    if pattern.direct_wires or pattern.output_copies:
-        flow = _lift_flow(pattern, flow)
-    positions, adjacency = _adjacency(pattern)
-    layers = _flow_layers(pattern, flow)
-    if isinstance(flow, PackedFlow):
-        correction_masks = flow.corrections
-        if flow.vertices != pattern.vertices:
-            # External witnesses may use a different vertex ordering.
-            bits = tuple(1 << positions[v] for v in flow.vertices)
-            correction_masks = {v: sum(bits[i] for i in _bits(mask))
-                                for v, mask in correction_masks.items()}
-    else:
-        correction_masks = {
-            v: sum(1 << positions[w] for w in members)
-            for v, members in flow[1].items()
-        }
-    y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
-    tableau_masks = _tableau_masks(pattern, positions, adjacency, correction_masks, y_mask)
+    data = _FocusedFlow(g, flow, infer_pauli)
+    pattern, layers, h_mask = data.pattern, data.layers, data.h_mask
+    tableau_masks = data.tableau_masks()
     rotation_sources = [v for layer in reversed(layers[1:]) for v in layer
                         if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle]
-    rotation_masks = [correction_masks[v] for v in rotation_sources]
-    strings = _extraction_strings(pattern, positions, adjacency, tableau_masks + rotation_masks, y_mask)
-    n, m = len(pattern.inputs), len(pattern.outputs)
-    rows = strings[:n + m]
-    output_wire = {v: j for j, v in enumerate(pattern.outputs)}
-    for q, v in enumerate(pattern.inputs):
-        if v in output_wire:
-            rows[n + q] = (0, 1 << output_wire[v], 0)
-    h_mask = sum(1 << q for q in pattern.output_hadamards)
-    for q in pattern.input_hadamards:
-        rows[q], rows[n + q] = rows[n + q], rows[q]
-    rows = [_hadamard(row, h_mask) for row in rows]
-    matrix = np.array([
-        [(x >> q) & 1 for q in range(m)] + [(z >> q) & 1 for q in range(m)] + [negative]
-        for x, z, negative in rows
-    ], dtype=np.uint8).reshape(n + m, 2 * m + 1)
-    try:
-        clifford = CliffordTableau(matrix)
-    except ValueError as exc:
-        raise PauliExtractionError(str(exc)) from exc
+    rotation_masks = [data.corrections[v] for v in rotation_sources]
+    strings = data.extraction_strings(tableau_masks + rotation_masks)
+    clifford = data.tableau(strings[:len(tableau_masks)])
     rotations: list[tuple[_Row, Fraction, Any]] = [
         (_hadamard(row, h_mask), _phase(-pattern.measurements[v].angle), v)
-        for v, row in zip(rotation_sources, strings[n + m:])
+        for v, row in zip(rotation_sources, strings[len(tableau_masks):])
     ]
     for q, angle in enumerate(pattern.output_phases):
         if angle != 0:

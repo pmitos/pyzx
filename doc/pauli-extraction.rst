@@ -67,6 +67,44 @@ With ``flow=None`` (the default), the extractor calls
 ``infer_pauli=False`` when supplying
 a gflow witness.
 
+Focused sets, stabilizers and the Clifford tableau
+--------------------------------------------------
+
+Use any of these functions independently. They accept the same graph,
+``flow`` and ``infer_pauli`` arguments as ``extract_pauli``. Passing a witness
+lets several queries share one flow solve.
+
+.. code-block:: python
+
+    basis = zx.focused_sets(g, flow=flow)
+    stabilizers = zx.extract_stabilizers(g, flow=flow)
+    tableau = zx.extract_clifford(g, flow=flow)
+
+* ``focused_sets`` returns a tuple of frozensets of original spider IDs.
+  They form a basis of :math:`\ker M` under symmetric difference. This
+  preserves the internal supports without computing any output strings.
+* ``extract_stabilizers`` computes only the signed output stabilizers.
+  The result is a uint8 array with one generator per row, in output wire
+  order, with X bits followed by Z bits and the negative sign bit.
+* ``extract_clifford`` returns the same :class:`~pyzx.tableau.CliffordTableau`
+  as ``extract_pauli(g, flow=flow).clifford`` without building the rotations.
+  For :math:`n` inputs and :math:`m` outputs, the stabilizers are exactly
+  ``tableau.matrix[2*n:]``, with shape :math:`(m-n,2m+1)`.
+
+These rows describe the **residual Clifford isometry**. The extractor sets
+XY measurement angles to zero and retains signed Pauli measurements. Output
+spider phases are always separate rotations, including Clifford phases. For
+example, an isolated zero-phase output spider :math:`o` with a simple boundary
+edge gives the focused set :math:`\{o\}` and the row ``[1, 0, 0]`` for
+:math:`+X`. Giving the spider phase :math:`\pi/2` leaves that residual row
+unchanged, while the full state is stabilized by :math:`+Y`.
+
+With distinct output spiders the basis and the stabilizer rows correspond
+in order. If several output wires share one spider, the graph kernel counts
+that spider once. Each additional wire contributes a further stabilizer
+for the copied output. The auxiliary vertices used to separate those wires
+are absent from the returned focused sets.
+
 Intermediate representation
 ---------------------------
 
