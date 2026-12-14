@@ -119,6 +119,53 @@ This verification code remains private to extraction; it does not call
 ``CliffordTableau.to_circuit()`` or expand rotations into elementary gates.
 Extraction and gate synthesis do not construct dense matrices.
 
+Rotation dependencies and commuting layers
+-------------------------------------------
+
+Use ``result.dependencies`` to inspect the Pauli dependency DAG. Entry
+``dependencies[j]`` lists, in increasing order, every earlier index ``i`` whose
+Pauli string anticommutes with that of rotation ``j``. The edge goes from
+``i`` to ``j``. Indices refer to ``result.rotations``, including output phases.
+The test uses the Pauli generators alone, so it works for symbolic angles
+and does not simplify special angles such as zero.
+
+.. code-block:: python
+
+    dependencies = result.dependencies
+    for j, earlier in enumerate(dependencies):
+        print(j, result.rotations[j], earlier)
+
+    for layer in result.commuting_layers():
+        print([result.rotations[i] for i in layer])
+
+Two strings anticommute when they have different nonidentity axes on an
+odd number of shared wires. The extractor computes this parity on demand
+using packed X and Z components. The same calculation works on a
+``PauliCircuit`` constructed without a flow witness.
+
+For two extracted XY rotations with source vertices :math:`u` before
+:math:`v`, the edge is equivalent to :math:`v \in p(u)`, where :math:`p`
+is the focused correction function. This is the corresponding entry of the
+order-demand product :math:`NC`. Computing from the strings avoids retaining
+the flow witness and also covers output phases.
+
+For example, the strings ``XI, ZI, XI, IY`` give dependencies
+``((), (0,), (1,), ())`` and layers ``((0, 3), (1,), (2,))``. Rotations 0
+and 2 commute, but the path through 1 fixes their relative order. Rotation
+3 can move to the first layer.
+
+Unlike the output-first ``flow_layers``, ``commuting_layers()`` gives rotation
+indices in execution order. Each rotation goes in the earliest layer after
+all its predecessors. The original order within a layer is stable, and the
+rotations in that layer may be reordered freely. They can share wires,
+so a layer need not be executable in parallel on a device.
+
+Neither query runs during extraction or synthesis. The dependency tuple can
+have quadratically many entries, so keep it for repeated queries. Both APIs
+read the current gates on each call. If only layers are needed,
+``commuting_layers()`` streams the predecessor masks without materialising
+the edge list.
+
 Optional elementary-gate conversion
 -----------------------------------
 

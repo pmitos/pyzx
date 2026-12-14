@@ -298,9 +298,10 @@ class PauliCircuit:
     ``rotations`` contains :class:`~pyzx.circuit.PauliExponential` gates.
     ``rotation_vertices`` records their source vertices, with ``None`` for
     output-phase rotations. ``flow_layers`` retains the witness's output-first
-    partial order. Call ``to_circuit()`` explicitly for a basic gate
-    decomposition. Extra output wires are
-    prepared in ket plus; no wires beyond the output register are added.
+    partial order. The rotation dependencies and commuting layers are computed
+    on demand. Call ``to_circuit()`` explicitly for a basic gate decomposition.
+    Extra output wires are prepared in ket plus. No wires beyond the output
+    register are added.
     """
 
     clifford: CliffordTableau
@@ -343,6 +344,53 @@ class PauliCircuit:
     @property
     def n_outputs(self) -> int:
         return self.clifford.n_outputs
+
+    def _dependency_masks(self) -> Iterator[int]:
+        """Yield one packed set of earlier anticommuting rotations at a time."""
+        # For each wire, bit i records the X or Z component of rotation i.
+        # XOR computes the symplectic product with all earlier strings at once.
+        xs = [0] * self.n_qubits
+        zs = [0] * self.n_qubits
+        for i, rotation in enumerate(self.rotations):
+            bit = 1 << i
+            predecessors = 0
+            for q, axis in zip(rotation.targets, rotation.pauli):
+                # Read both components before inserting a Y on this wire.
+                x, z = xs[q], zs[q]
+                if axis in "XY":
+                    predecessors ^= z
+                    xs[q] |= bit
+                if axis in "YZ":
+                    predecessors ^= x
+                    zs[q] |= bit
+            yield predecessors
+
+    @property
+    def dependencies(self) -> tuple[tuple[int, ...], ...]:
+        """Earlier rotation indices whose Pauli strings anticommute with each rotation.
+
+        Entry j lists all such i < j in increasing order. These edges define
+        the Pauli dependency DAG, independently of angle values. The tuple is
+        built on access. Keep the result for repeated queries.
+        """
+        return tuple(tuple(_bits(mask)) for mask in self._dependency_masks())
+
+    def commuting_layers(self) -> tuple[tuple[int, ...], ...]:
+        """Group rotation indices into the earliest commuting layers in execution order.
+
+        Each rotation follows every earlier anticommuting rotation. Indices
+        within a layer retain their original order. Commuting rotations can
+        share wires. This calculation streams the DAG without storing its edges.
+        """
+        depths: list[int] = []
+        layers: list[list[int]] = []
+        for i, mask in enumerate(self._dependency_masks()):
+            depth = 1 + max((depths[j] for j in _bits(mask)), default=-1)
+            if depth == len(layers):
+                layers.append([])
+            layers[depth].append(i)
+            depths.append(depth)
+        return tuple(tuple(layer) for layer in layers)
 
     def to_circuit(self) -> Circuit:
         """Explicitly convert to elementary gates, up to a global scalar.

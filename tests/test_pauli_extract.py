@@ -373,6 +373,73 @@ class TestPauliExtract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bind the Pauli exponential angle"):
             PauliCircuit(clifford, (PauliExponential("X", new_var("theta", False), 0),)).to_matrix()
 
+    def test_lazy_dependencies_include_output_phases(self):
+        graph = open_graph((Fraction(1, 3), Fraction(1, 5)), ((0, 1),), (0,), (1,))
+        with patch.object(PauliCircuit, "_dependency_masks", side_effect=AssertionError("eager DAG")):
+            result = extract_pauli(graph)
+            self.assert_same(graph.to_matrix(), result.to_matrix())
+            self.assert_same(graph.to_matrix(), result.to_circuit().to_matrix())
+        self.assertEqual(result.rotation_vertices, (0, None))
+        self.assertEqual(result.dependencies, ((), (0,)))
+        self.assertEqual(result.commuting_layers(), ((0,), (1,)))
+        empty = extract_pauli(Graph())
+        self.assertEqual(empty.dependencies, ())
+        self.assertEqual(empty.commuting_layers(), ())
+
+    def test_dependencies_match_focused_corrections(self):
+        # For XY rotation sources u before v, the order-demand entry is
+        # exactly the membership of v in p(u). Include a signed Y measurement.
+        graph = open_graph((Fraction(1, 3), Fraction(1, 2), Fraction(1, 4),
+                            Fraction(1, 5), Fraction(1, 6), 0),
+                           tuple((i, i + 1) for i in range(5)), (0,), (5,))
+        flow = pauli_flow(graph)
+        assert flow is not None
+        result = extract_pauli(graph, flow=flow)
+        sources = result.rotation_vertices
+        self.assertEqual(len(sources), 4)
+        self.assertNotIn(1, sources)
+        expected = tuple(tuple(i for i, u in enumerate(sources[:j]) if v in flow[1][u])
+                         for j, v in enumerate(sources))
+        self.assertEqual(result.dependencies, expected)
+
+    def test_commuting_layers_preserve_dependencies(self):
+        clifford = CliffordTableau(np.eye(4, 5, dtype=np.uint8))
+        rotations = (
+            PauliExponential("X", Fraction(1, 3), 0),
+            PauliExponential("Z", Fraction(1, 4), 0),
+            PauliExponential("X", Fraction(1, 5), 0),
+            PauliExponential("Y", Fraction(-1, 3), 1),
+            PauliExponential("YY", Fraction(1, 7), 1, 0),
+        )
+        result = PauliCircuit(clifford, rotations)
+        # 0 and 2 commute, but 1 must stay between them. 3 can move to the front.
+        self.assertEqual(result.dependencies, ((), (0,), (1,), (), (0, 1, 2)))
+        layers = result.commuting_layers()
+        self.assertEqual(layers, ((0, 3), (1,), (2,), (4,)))
+        scheduled = tuple(rotations[i] for layer in layers for i in reversed(layer))
+        np.testing.assert_allclose(PauliCircuit(clifford, scheduled).to_matrix(),
+                                   result.to_matrix(), atol=1e-12)
+
+    def test_packed_dependencies_match_local_anticommutation_parity(self):
+        rng = random.Random(1837)
+        clifford = CliffordTableau(np.eye(12, 13, dtype=np.uint8))
+        rotations = []
+        for _ in range(130):
+            targets = rng.sample(range(6), rng.randint(1, 6))
+            axes = "".join(rng.choice("XYZ") for _ in targets)
+            rotations.append(PauliExponential(axes, Fraction(1, 3), *targets))
+        result = PauliCircuit(clifford, tuple(rotations))
+        strings = [dict(zip(g.targets, g.pauli)) for g in rotations]
+        expected = tuple(
+            tuple(i for i, a in enumerate(strings[:j])
+                  if sum(a[q] != b[q] for q in a.keys() & b.keys()) % 2)
+            for j, b in enumerate(strings)
+        )
+        self.assertEqual(result.dependencies, expected)
+        depth = {i: d for d, layer in enumerate(result.commuting_layers()) for i in layer}
+        for j, earlier in enumerate(expected):
+            self.assertEqual(depth[j], max((depth[i] + 1 for i in earlier), default=0))
+
     def test_supplied_public_witness_is_reused_without_dense_arithmetic(self):
         circuit = Circuit(2)
         circuit.add_gate("HAD", 0)
