@@ -105,6 +105,44 @@ that spider once. Each additional wire contributes a further stabilizer
 for the copied output. The auxiliary vertices used to separate those wires
 are absent from the returned focused sets.
 
+Reusing a packed basis
+~~~~~~~~~~~~~~~~~~~~~~
+
+If you need the focused sets as well as their signed boundaries, request
+integer masks and pass them back with ``basis=``.
+
+.. code-block:: python
+
+    flow = zx.flow.pauli_flow(g, packed=True)
+    if flow is None:
+        raise ValueError("No Pauli flow")
+    basis = zx.focused_sets(g, flow=flow, packed=True)
+
+    # The basis alone suffices for signed stabilizers.
+    stabilizers = zx.extract_stabilizers(g, basis=basis)
+
+    # Logical images and rotations also need the flow corrections.
+    tableau = zx.extract_clifford(g, flow=flow, basis=basis)
+    result = zx.extract_pauli(g, flow=flow, basis=basis)
+
+The result is a :class:`~pyzx.pauli_extract.PackedFocusedSets` with one
+integer mask per generator. Bit ``i`` of ``basis.masks[j]`` corresponds to
+``basis.vertices[i]`` in graph spider order, the same order used by the
+cubic flow finder. XOR of two masks gives their symmetric difference.
+An empty kernel has ``basis.masks == ()``.
+
+All extraction entry points accept this packed basis. They reuse its
+generators in the supplied order and restore any shared-output stabilizers
+internally. The usual path uses the integers directly. A different vertex
+order requires reindexing. Passing only ``basis`` to ``extract_stabilizers``
+skips flow finding entirely. For a single full extraction, just call
+``extract_pauli``, which already keeps its intermediate masks packed.
+
+As with a supplied flow, use a valid basis for the same graph and measurement
+labels, including the same ``infer_pauli`` setting. The extractor checks the
+coordinates, number of masks and allowed bits. The caller is responsible
+for independence and membership in the flow-demand kernel.
+
 Intermediate representation
 ---------------------------
 

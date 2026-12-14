@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Literal
+from typing import Any, Generic, Literal, overload
 
 import numpy as np
 
@@ -32,7 +32,7 @@ from .symbolic import Poly
 from .tableau import CliffordTableau
 from .utils import EdgeType, VertexType
 
-__all__ = ["PauliExponential", "PauliCircuit", "PauliExtractionError",
+__all__ = ["PauliExponential", "PauliCircuit", "PauliExtractionError", "PackedFocusedSets",
            "extract_pauli", "extract_circuit_pauli", "focused_sets",
            "extract_stabilizers", "extract_clifford"]
 
@@ -42,6 +42,18 @@ _Row = tuple[int, int, int]  # Packed X support, Z support, negative sign bit.
 
 class PauliExtractionError(ValueError):
     """Invalid diagram, invalid witness, absent flow or unsupported domain."""
+
+
+@dataclass(frozen=True, slots=True)
+class PackedFocusedSets(Generic[VT]):
+    """A basis of focused sets stored as integer masks.
+
+    Bit i of each mask selects ``vertices[i]``. Coordinates cover the original
+    spiders in graph order, as in :class:`~pyzx.flow.PackedFlow`.
+    """
+
+    vertices: tuple[VT, ...]
+    masks: tuple[int, ...]
 
 
 def _bits(value: int) -> Iterator[int]:
@@ -79,6 +91,12 @@ class _ExtractionGraph:
     output_phases: tuple[Fraction, ...]
     direct_wires: tuple[Any, ...]
     output_copies: tuple[tuple[Any, Any, Any], ...]
+
+    @property
+    def spiders(self) -> tuple[Any, ...]:
+        """Boundary normalisation only appends vertices after the original spiders."""
+        extra = len(self.direct_wires) + 2 * len(self.output_copies)
+        return self.vertices[:len(self.vertices) - extra]
 
     @classmethod
     def from_graph(cls, graph: BaseGraph, *, infer_pauli: bool = True) -> _ExtractionGraph:
@@ -465,8 +483,7 @@ def _flow_layers(pattern: _ExtractionGraph, flow: Flow) -> tuple[tuple[Any, ...]
 
 def _lift_flow(pattern: _ExtractionGraph, flow: Flow) -> Flow:
     """Add the corrections for internal boundary normalisation."""
-    added = {v for _, measured, out in pattern.output_copies for v in (measured, out)}
-    original_vertices = set(pattern.vertices) - set(pattern.direct_wires) - added
+    original_vertices = set(pattern.spiders)
     original_measured = set(pattern.measurements) - {measured for _, measured, _ in pattern.output_copies}
     forward = flow.layers if isinstance(flow, PackedFlow) else flow[0]
     corrections = flow.corrections if isinstance(flow, PackedFlow) else flow[1]
@@ -552,68 +569,53 @@ def _signed_matrix(rows: list[_Row], width: int, h_mask: int) -> np.ndarray:
     ], dtype=np.uint8).reshape(len(rows), 2 * width + 1)
 
 
-class _FocusedFlow:
-    """Focused corrections and graph data in a common packed coordinate system."""
+class _PackedPattern:
+    """Common coordinates for signed extraction, with or without a flow witness."""
 
-    def __init__(self, g: BaseGraph, flow: Flow | None, infer_pauli: bool) -> None:
+    def __init__(self, g: BaseGraph, infer_pauli: bool) -> None:
         if not isinstance(g, BaseGraph):
             raise TypeError("Pauli extraction expects a PyZX graph")
         pattern = _ExtractionGraph.from_graph(g, infer_pauli=infer_pauli)
         if len(pattern.inputs) > len(pattern.outputs):
             raise PauliExtractionError("Pauli extraction requires at least as many outputs as inputs")
-        if flow is None:
-            flow = pauli_flow(g, packed=True) if infer_pauli else gflow(g, packed=True)
-            if flow is None:
-                raise PauliExtractionError("the graph has no Pauli flow")
-        if pattern.direct_wires or pattern.output_copies:
-            flow = _lift_flow(pattern, flow)
         self.pattern = pattern
-        self.layers = _flow_layers(pattern, flow)
-        positions, self.adjacency = _adjacency(pattern)
-        self.positions = positions
-        if isinstance(flow, PackedFlow):
-            correction_masks = flow.corrections
-            if flow.vertices != pattern.vertices:
-                # External witnesses may use a different vertex ordering.
-                bits = tuple(1 << positions[v] for v in flow.vertices)
-                correction_masks = {v: sum(bits[i] for i in _bits(mask))
-                                    for v, mask in correction_masks.items()}
-        else:
-            correction_masks = {
-                v: sum(1 << positions[w] for w in members)
-                for v, members in flow[1].items()
-            }
-        self.corrections = correction_masks
-        self.y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
-        self.measured = sum(1 << positions[v] for v in pattern.measurements)
+        self.positions, self.adjacency = _adjacency(pattern)
+        self.y_mask = sum(1 << self.positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
         self.h_mask = sum(1 << q for q in pattern.output_hadamards)
 
-    def focus_singleton(self, i: int) -> int:
-        # The demand of {i} is its measured neighbours, plus i for a Y
-        # measurement. XOR the corresponding columns of C to cancel it.
-        singleton = 1 << i
-        demand = (self.adjacency[i] & self.measured) ^ (singleton & self.y_mask)
-        result = singleton
-        for j in _bits(demand):
-            result ^= self.corrections[self.pattern.vertices[j]]
-        return result
+    def lift_basis(self, basis: PackedFocusedSets[Any]) -> list[int]:
+        """Check the supplied coordinates and restore any shared-output generators."""
+        if not isinstance(basis, PackedFocusedSets):
+            raise TypeError("basis must be a PackedFocusedSets instance")
+        pattern = self.pattern
+        vertices = pattern.spiders
+        reorder = basis.vertices != vertices
+        if reorder and (len(basis.vertices) != len(vertices) or set(basis.vertices) != set(vertices)):
+            raise PauliExtractionError("packed basis coordinates do not match the pattern")
+        dimension = len(pattern.outputs) - len(pattern.inputs) - len(pattern.output_copies)
+        if len(basis.masks) != dimension:
+            raise PauliExtractionError("wrong number of focused sets")
+        limit = 1 << len(vertices)
+        if any(type(s) is not int or not 0 < s < limit for s in basis.masks):
+            raise PauliExtractionError("invalid focused set mask")
+        if reorder:
+            bits = tuple(1 << self.positions[v] for v in basis.vertices)
+            masks = [sum(bits[i] for i in _bits(s)) for s in basis.masks]
+        else:
+            masks = list(basis.masks)
+        inputs = sum(1 << self.positions[v] for v in pattern.inputs)
+        if any(mask & inputs for mask in masks):
+            raise PauliExtractionError("focused sets cannot contain inputs")
 
-    def focused_masks(self) -> list[int]:
-        # On non-inputs focusing is I + CM, the projection onto ker M along
-        # im C. Projecting a complement of im C gives a basis of focused sets.
-        if len(self.pattern.inputs) == len(self.pattern.outputs):
-            return []
-        inputs = sum(1 << self.positions[v] for v in self.pattern.inputs)
-        non_inputs = ((1 << len(self.pattern.vertices)) - 1) & ~inputs
-        free = _free_coordinates(non_inputs, self.corrections)
-        return [self.focus_singleton(i) for i in _bits(free)]
-
-    def tableau_masks(self) -> list[int]:
-        # Simmons C.3-C.5: the virtual input's initial corrector is {i}.
-        # Unmeasured inputs pass Z through to the output in tableau().
-        xs = [self.focus_singleton(self.positions[v]) for v in self.pattern.inputs]
-        zs = [self.corrections.get(v, 0) for v in self.pattern.inputs]
-        return xs + zs + self.focused_masks()
+        # A copied output inherits its root's X component. Each intervening
+        # X measurement also gives an independent singleton (a ZZ stabilizer).
+        for root, measured, out in pattern.output_copies:
+            root_bit, out_bit = 1 << self.positions[root], 1 << self.positions[out]
+            for j in range(dimension):
+                if masks[j] & root_bit:
+                    masks[j] |= out_bit
+            masks.append(1 << self.positions[measured])
+        return masks
 
     def extraction_strings(self, masks: list[int]) -> list[_Row]:
         """Compute signed output strings for the requested generators in one batch."""
@@ -637,6 +639,63 @@ class _FocusedFlow:
             rows.append((x, z, negative))
         return rows
 
+
+class _FocusedFlow(_PackedPattern):
+    """Focused corrections for logical images, rotations and kernel construction."""
+
+    def __init__(self, g: BaseGraph, flow: Flow | None, infer_pauli: bool) -> None:
+        super().__init__(g, infer_pauli)
+        pattern, positions = self.pattern, self.positions
+        if flow is None:
+            flow = pauli_flow(g, packed=True) if infer_pauli else gflow(g, packed=True)
+            if flow is None:
+                raise PauliExtractionError("the graph has no Pauli flow")
+        if pattern.direct_wires or pattern.output_copies:
+            flow = _lift_flow(pattern, flow)
+        self.layers = _flow_layers(pattern, flow)
+        if isinstance(flow, PackedFlow):
+            correction_masks = flow.corrections
+            if flow.vertices != pattern.vertices:
+                # External witnesses may use a different vertex ordering.
+                bits = tuple(1 << positions[v] for v in flow.vertices)
+                correction_masks = {v: sum(bits[i] for i in _bits(mask))
+                                    for v, mask in correction_masks.items()}
+        else:
+            correction_masks = {
+                v: sum(1 << positions[w] for w in members)
+                for v, members in flow[1].items()
+            }
+        self.corrections = correction_masks
+        self.measured = sum(1 << positions[v] for v in pattern.measurements)
+
+    def focus_singleton(self, i: int) -> int:
+        # The demand of {i} is its measured neighbours, plus i for a Y
+        # measurement. XOR the corresponding columns of C to cancel it.
+        singleton = 1 << i
+        demand = (self.adjacency[i] & self.measured) ^ (singleton & self.y_mask)
+        result = singleton
+        for j in _bits(demand):
+            result ^= self.corrections[self.pattern.vertices[j]]
+        return result
+
+    def focused_masks(self) -> list[int]:
+        # On non-inputs focusing is I + CM, the projection onto ker M along
+        # im C. Projecting a complement of im C gives a basis of focused sets.
+        if len(self.pattern.inputs) == len(self.pattern.outputs):
+            return []
+        inputs = sum(1 << self.positions[v] for v in self.pattern.inputs)
+        non_inputs = ((1 << len(self.pattern.vertices)) - 1) & ~inputs
+        free = _free_coordinates(non_inputs, self.corrections)
+        return [self.focus_singleton(i) for i in _bits(free)]
+
+    def tableau_masks(self, basis: PackedFocusedSets[Any] | None) -> list[int]:
+        # Simmons C.3-C.5: the virtual input's initial corrector is {i}.
+        # Unmeasured inputs pass Z through to the output in tableau().
+        xs = [self.focus_singleton(self.positions[v]) for v in self.pattern.inputs]
+        zs = [self.corrections.get(v, 0) for v in self.pattern.inputs]
+        free = self.focused_masks() if basis is None else self.lift_basis(basis)
+        return xs + zs + free
+
     def tableau(self, rows: list[_Row]) -> CliffordTableau:
         """Finish the logical rows at the boundaries and include the free stabilizers."""
         n = len(self.pattern.inputs)
@@ -653,31 +712,54 @@ class _FocusedFlow:
             raise PauliExtractionError(str(exc)) from exc
 
 
+@overload
 def focused_sets(
     g: BaseGraph[VT, ET], *, flow: Flow | None = None,
-    infer_pauli: bool = True,
-) -> tuple[frozenset[VT], ...]:
+    infer_pauli: bool = True, packed: Literal[False] = False,
+) -> tuple[frozenset[VT], ...]: ...
+
+
+@overload
+def focused_sets(
+    g: BaseGraph[VT, ET], *, flow: Flow | None = None,
+    infer_pauli: bool = True, packed: Literal[True],
+) -> PackedFocusedSets[VT]: ...
+
+
+@overload
+def focused_sets(
+    g: BaseGraph[VT, ET], *, flow: Flow | None = None,
+    infer_pauli: bool = True, packed: bool,
+) -> tuple[frozenset[VT], ...] | PackedFocusedSets[VT]: ...
+
+
+def focused_sets(
+    g: BaseGraph[VT, ET], *, flow: Flow | None = None,
+    infer_pauli: bool = True, packed: bool = False,
+) -> tuple[frozenset[VT], ...] | PackedFocusedSets[VT]:
     """Return a basis of the flow-demand kernel on the original non-input spiders.
 
     Each set is a generator under symmetric difference. A spider shared by
     several output wires counts once. No logical rows or signs are computed.
+    Set ``packed=True`` to keep integer masks in a :class:`PackedFocusedSets`
+    for reuse via ``basis=``. Otherwise return a tuple of frozensets.
     Graph and witness conventions are those of :func:`extract_pauli`.
     """
     data = _FocusedFlow(g, flow, infer_pauli)
-    # Splitting an output adds one free singleton per copy. Restriction to
-    # original vertices drops those singletons and undoes the lifted corrections.
-    added = {v for _, measured, out in data.pattern.output_copies for v in (measured, out)}
-    basis = []
-    for mask in data.focused_masks():
-        members = frozenset(data.pattern.vertices[i] for i in _bits(mask)) - added
-        if members:
-            basis.append(members)
-    return tuple(basis)
+    vertices = data.pattern.spiders
+    masks = data.focused_masks()
+    if data.pattern.output_copies:
+        # Project onto the original coordinates and omit copy-only singletons.
+        original = (1 << len(vertices)) - 1
+        masks = [s & original for s in masks if s & original]
+    if packed:
+        return PackedFocusedSets(vertices, tuple(masks))
+    return tuple(frozenset(vertices[i] for i in _bits(s)) for s in masks)
 
 
 def extract_stabilizers(
     g: BaseGraph, *, flow: Flow | None = None,
-    infer_pauli: bool = True,
+    infer_pauli: bool = True, basis: PackedFocusedSets[Any] | None = None,
 ) -> np.ndarray:
     """Return the signed output stabilizers of the residual Clifford isometry.
 
@@ -685,31 +767,38 @@ def extract_stabilizers(
     with X bits, Z bits and a negative sign bit as in
     :class:`~pyzx.tableau.CliffordTableau`.
     These are the last m-n rows of :func:`extract_clifford`. Logical rows
-    and rotations are skipped. See :func:`extract_pauli` for witness conventions.
+    and rotations are skipped. A valid packed ``basis`` alone suffices without
+    a flow solve. See :func:`extract_pauli` for witness and basis conventions.
     """
-    data = _FocusedFlow(g, flow, infer_pauli)
-    rows = data.extraction_strings(data.focused_masks())
+    if basis is not None and flow is None:
+        data = _PackedPattern(g, infer_pauli)
+        masks = data.lift_basis(basis)
+    else:
+        data = _FocusedFlow(g, flow, infer_pauli)
+        masks = data.focused_masks() if basis is None else data.lift_basis(basis)
+    rows = data.extraction_strings(masks)
     return _signed_matrix(rows, len(data.pattern.outputs), data.h_mask)
 
 
 def extract_clifford(
     g: BaseGraph, *, flow: Flow | None = None,
-    infer_pauli: bool = True,
+    infer_pauli: bool = True, basis: PackedFocusedSets[Any] | None = None,
 ) -> CliffordTableau:
     """Return the residual Clifford tableau without constructing rotations.
 
     Equivalent to ``extract_pauli(g, ...).clifford``. Measured XY angles are
     set to zero and signed Pauli measurements are retained. Output spider
-    phases remain separate rotations even at Clifford angles. See
-    :func:`extract_pauli` for graph and witness conventions.
+    phases remain separate rotations even at Clifford angles. Supply both
+    ``flow`` and ``basis`` to reuse the corrections and focused sets as in
+    :func:`extract_pauli`.
     """
     data = _FocusedFlow(g, flow, infer_pauli)
-    return data.tableau(data.extraction_strings(data.tableau_masks()))
+    return data.tableau(data.extraction_strings(data.tableau_masks(basis)))
 
 
 def extract_pauli(
     g: BaseGraph, *, flow: Flow | None = None,
-    infer_pauli: bool = True,
+    infer_pauli: bool = True, basis: PackedFocusedSets[Any] | None = None,
 ) -> PauliCircuit:
     """Return a :class:`PauliCircuit` following Simmons's extraction.
 
@@ -721,14 +810,17 @@ def extract_pauli(
     this calls :func:`pyzx.flow.pauli_flow`. A supplied ``flow`` is assumed to
     be a valid, focused, forward ``(layers, corrections)`` witness for the same
     graph and inferred measurement labels. Both ordinary correction sets and
-    :class:`~pyzx.flow.PackedFlow` are accepted. Only the structure is checked.
+    :class:`~pyzx.flow.PackedFlow` are accepted. A packed ``basis`` from
+    :func:`focused_sets` for the same graph and labels skips kernel construction.
+    Logical images and rotations still require the flow. Only the structure
+    of supplied witnesses and bases is checked.
     Set ``infer_pauli=False`` to keep all measured spiders as XY and use gflow,
     including when supplying a gflow witness. Grounds, fewer outputs than
     inputs and symbolic phases are rejected. Results omit the global scalar.
     """
     data = _FocusedFlow(g, flow, infer_pauli)
     pattern, layers, h_mask = data.pattern, data.layers, data.h_mask
-    tableau_masks = data.tableau_masks()
+    tableau_masks = data.tableau_masks(basis)
     rotation_sources = [v for layer in reversed(layers[1:]) for v in layer
                         if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle]
     rotation_masks = [data.corrections[v] for v in rotation_sources]
@@ -757,7 +849,7 @@ def extract_pauli(
 
 def extract_circuit_pauli(
     g: BaseGraph, *, flow: Flow | None = None,
-    infer_pauli: bool = True,
+    infer_pauli: bool = True, basis: PackedFocusedSets[Any] | None = None,
 ) -> PauliCircuit:
     """Return a :class:`PauliCircuit`, as :func:`extract_pauli` does.
 
@@ -766,4 +858,4 @@ def extract_circuit_pauli(
     basic gate decomposition. See :func:`extract_pauli` for domain, phase
     and witness conventions.
     """
-    return extract_pauli(g, flow=flow, infer_pauli=infer_pauli)
+    return extract_pauli(g, flow=flow, infer_pauli=infer_pauli, basis=basis)

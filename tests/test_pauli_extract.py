@@ -100,6 +100,46 @@ class TestPauliExtract(unittest.TestCase):
         np.testing.assert_array_equal(stabilizers, expected)
         np.testing.assert_array_equal(zx.extract_clifford(graph).matrix, expected)
 
+    def test_packed_focused_sets_reused_by_all_extractors(self):
+        graph = open_graph((Fraction(1, 3), 0, Fraction(1, 2), 0),
+                           ((0, 1), (2, 3)), (0,), (1, 3))
+        flow = pauli_flow(graph, packed=True)
+        assert flow is not None
+        expected = extract_pauli(graph, flow=flow)
+        with patch("pyzx.pauli_extract.pauli_flow", side_effect=AssertionError("another solve")):
+            basis = zx.focused_sets(graph, flow=flow, packed=True)
+            self.assertEqual(basis, zx.PackedFocusedSets(flow.vertices, (0b1100,)))
+            with patch("pyzx.pauli_extract._FocusedFlow.focused_masks",
+                       side_effect=AssertionError("another kernel calculation")):
+                rows = zx.extract_stabilizers(graph, basis=basis)
+                np.testing.assert_array_equal(rows, expected.clifford.matrix[2:])
+                tableau = zx.extract_clifford(graph, flow=flow, basis=basis)
+                np.testing.assert_array_equal(tableau.matrix, expected.clifford.matrix)
+                for extractor in (extract_pauli, extract_circuit_pauli):
+                    self.assertEqual(extractor(graph, flow=flow, basis=basis), expected)
+
+    def test_reordered_and_recombined_packed_basis(self):
+        graph = open_graph((0, 0), ((0, 1),), (), (0, 1))
+        # In reverse vertex order, 11 gives (XZ)(ZX) = YY and 01 gives ZX.
+        basis = zx.PackedFocusedSets((1, 0), (3, 1))
+        expected = [[1, 1, 1, 1, 0], [0, 1, 1, 0, 0]]
+        np.testing.assert_array_equal(zx.extract_stabilizers(graph, basis=basis), expected)
+        result = extract_pauli(graph, basis=basis)
+        np.testing.assert_array_equal(result.clifford.matrix, expected)
+        self.assert_same(graph.to_matrix(), result.to_matrix())
+
+    def test_invalid_packed_focused_set_coordinates(self):
+        graph = open_graph((0, 0), (), (0,), (0, 1))
+        for vertices, masks in [((0, 0), (2,)), ((0, 2), (2,)), ((0, 1), ()),
+                                ((0, 1), (1,)), ((0, 1), (0,)), ((0, 1), (4,)),
+                                ((0, 1), (-1,)), ((1, 0), (True,))]:
+            with self.subTest(vertices=vertices, masks=masks):
+                basis = zx.PackedFocusedSets(vertices, masks)
+                with self.assertRaises(PauliExtractionError):
+                    zx.extract_stabilizers(graph, basis=basis)
+                with self.assertRaises(PauliExtractionError):
+                    zx.extract_clifford(graph, basis=basis)
+
     def test_independent_extraction_reuses_flow_and_skips_rotations(self):
         # Even a Clifford output phase is separate from the residual tableau.
         graph = open_graph((Fraction(1, 3), 0, Fraction(1, 2)), ((0, 1),), (0,), (1, 2))
@@ -122,6 +162,9 @@ class TestPauliExtract(unittest.TestCase):
     def test_empty_kernel_and_missing_flow(self):
         for graph in (Graph(), open_graph((0,), (), (0,), (0,))):
             self.assertEqual(zx.focused_sets(graph), ())
+            basis = zx.focused_sets(graph, packed=True)
+            self.assertEqual(basis.masks, ())
+            self.assertEqual(extract_pauli(graph, basis=basis), extract_pauli(graph))
             self.assertEqual(zx.extract_stabilizers(graph).shape, (0, 2 * len(graph.outputs()) + 1))
             np.testing.assert_array_equal(zx.extract_clifford(graph).matrix,
                                           extract_pauli(graph).clifford.matrix)
@@ -289,6 +332,9 @@ class TestPauliExtract(unittest.TestCase):
         graph.set_inputs((inp,))
         graph.set_outputs((state_out, out))
         flow = pauli_flow(graph)
+        basis = zx.focused_sets(graph, flow=flow, packed=True)
+        self.assertEqual(basis, zx.PackedFocusedSets((state,), (1,)))
+        self.assertEqual(extract_pauli(graph, basis=basis), extract_pauli(graph))
         with patch("pyzx.pauli_extract.pauli_flow", side_effect=AssertionError("another solve")):
             result = extract_pauli(graph, flow=flow)
         self.assert_same(graph.to_matrix(), result.to_matrix())
@@ -297,6 +343,10 @@ class TestPauliExtract(unittest.TestCase):
         graph = open_graph((0,) * 70, (), (0,), tuple(reversed(vertices)))
         result = extract_pauli(graph)
         self.assertEqual(result.clifford.matrix.shape, (71, 141))
+        basis = zx.focused_sets(graph, packed=True)
+        self.assertEqual(basis.masks[-1], 1 << 69)
+        np.testing.assert_array_equal(zx.extract_stabilizers(graph, basis=basis),
+                                      result.clifford.matrix[2:])
         expected = np.zeros(141, dtype=np.uint8)
         expected[69] = 1
         np.testing.assert_array_equal(result.clifford.matrix[0], expected)
@@ -336,7 +386,11 @@ class TestPauliExtract(unittest.TestCase):
                     # Only the original spider can occur in the graph kernel.
                     basis = zx.focused_sets(graph, flow=flow, infer_pauli=infer)
                     self.assertEqual(basis, () if inputs else (frozenset({root}),))
-                    rows = zx.extract_stabilizers(graph, flow=packed, infer_pauli=infer)
+                    kernel = zx.focused_sets(graph, flow=packed, infer_pauli=infer, packed=True)
+                    self.assertEqual(kernel, zx.PackedFocusedSets((root,), () if inputs else (1,)))
+                    self.assertEqual(result, extract_pauli(graph, flow=packed, infer_pauli=infer,
+                                                           basis=kernel))
+                    rows = zx.extract_stabilizers(graph, basis=kernel, infer_pauli=infer)
                     np.testing.assert_array_equal(rows, result.clifford.matrix[2 * inputs:])
                     tableau = zx.extract_clifford(graph, flow=flow, infer_pauli=infer)
                     np.testing.assert_array_equal(tableau.matrix, result.clifford.matrix)
