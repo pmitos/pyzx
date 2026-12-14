@@ -382,7 +382,7 @@ def apply_parity_map(
     return Phi
 
 
-def phase_tensor(E: NDArray[np.int8]) -> NDArray[np.complex128]:
+def phase_tensor(E: NDArray[np.int8]) -> NDArray[np.float64]:
     """
     Generate P_{a,b} = (-1)^{<a, Eb>} / sqrt(2)^|E|.
 
