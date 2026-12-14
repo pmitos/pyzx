@@ -146,34 +146,74 @@ by a Hadamard. The first ``n_inputs`` wires carry the original inputs.
 Implementation
 --------------
 
-The Pauli rotations use the extraction strings derived from a focused Pauli
-flow in Lemma C.2. In the proof of Theorem C.12, Simmons obtains the logical
-Pauli images from extraction strings, using input extensions for the X
-images. The free output stabilizers come from focused sets.
+The extractor uses the same focused corrections for the Pauli rotations and
+the Clifford tableau. For the residual Clifford map it sets XY angles to zero
+and keeps the signed X and Y measurements. Shared output spiders are separated
+internally and the flow witness is extended to cover the added vertices.
 
-This implementation reconstructs the residual Clifford isometry by projecting
-a Choi stabilizer tableau. It sets the XY measurement angles to zero and
-keeps the signed Pauli measurements. Elimination on the input-reference
-columns yields the logical X and Z images, and the remaining rows give the
-free output stabilizers. This computes the tableau without a flow solve on
-an input-extended graph.
+Focusing a singleton
+~~~~~~~~~~~~~~~~~~~~~
 
-Pauli supports and stabilizer incidence columns are packed into Python
-integers during extraction. The output rotation supports are converted to
-axis strings and target tuples when constructing the gates. The incidence columns locate
-the rows affected by each measurement.
-Shared output spiders are separated internally, and a supplied witness is
-extended to account for the added vertices.
+Let :math:`p(v)` denote the correction set of a measured vertex and let
+:math:`C` have these sets as its binary columns. For the supported labels
+the `Mitosek–Backens flow-demand matrix
+<https://doi.org/10.1088/1751-8121/ae2999>`_ satisfies :math:`MC=I` for a
+focused witness. The demand of a singleton :math:`u` consists of its measured
+neighbours, plus :math:`u` itself if it is Y-measured. This rule also defines
+the demand on an input, whose column is normally omitted from :math:`M`.
 
-Focused flow determines the measured part of :math:`\operatorname{Odd}(p(v))` as
-:math:`\{v\} \mathbin{\triangle} (p(v) \cap Y_{\rm meas})`, where
-:math:`Y_{\rm meas}` is the set of Y-measured vertices. The extractor computes
-the output part from the same transpose used to compute the induced-edge signs.
-The transpose has one packed rotation-membership vector per vertex. Each edge
-contributes to the sign of every correction set containing both endpoints, by
-ANDing its endpoint vectors and XORing the results. Each output's X support
-comes from its own membership vector. Its Z support comes from XORing the
-membership vectors of its neighbours.
+.. math::
+
+   D(u) &= (N(u) \setminus O) \mathbin{\triangle}
+           (\{u\} \cap Y_{\rm meas}), \\
+   F(u) &= \{u\} \mathbin{\triangle}
+           \mathop{\triangle}_{v \in D(u)} p(v).
+
+Each symmetric difference with :math:`p(v)` cancels exactly one demand.
+The resulting generator sets give the tableau in row order.
+
+* **Logical X.** Use :math:`F(i)` for input :math:`i`. This focuses the
+  initial correction :math:`\{i\}` of Simmons's virtual input extension
+  (Definition C.3 and Lemmas C.4–C.5) without adding a vertex.
+* **Logical Z.** Use :math:`p(i)` for a measured input. An input that is
+  also an output passes Z straight through to that output wire.
+* **Free stabilizers.** On non-inputs, focusing acts as :math:`I+CM`.
+  This projects onto :math:`\ker M` along :math:`\operatorname{im} C`.
+  Focusing unit vectors complementary to the columns of :math:`C` therefore
+  gives a basis of :math:`|O|-|I|` focused sets (Simmons, Lemmas C.6–C.8).
+
+The cubic finder uses only pivot coordinates in its corrections, so the
+unused non-input coordinates give this complement directly. If a supplied
+witness uses more coordinates, the extractor reduces the packed columns of
+:math:`C` to identify pivot rows and takes the remaining coordinates.
+Different witnesses can give different logical representatives and stabilizer
+bases for the same Clifford isometry.
+
+Signed output strings
+~~~~~~~~~~~~~~~~~~~~~
+
+For a rotation use :math:`S=p(v)` as in Simmons's Lemma C.2. For a tableau row
+use the corresponding set above. The output X and Z supports are
+:math:`S\cap O` and :math:`\operatorname{Odd}(S)\cap O`. A single packed
+transpose gives each vertex's membership across all strings. XORing the
+membership vectors of an output's neighbours gives its Z support. ANDing the
+two endpoint vectors of each edge and XORing over edges gives all induced-edge
+parities.
+
+Let :math:`D_-` contain the negative X and Y measurements. Before boundary
+Hadamards, the sign exponent for these labels is
+
+.. math::
+
+   |E(G[S])| +
+   \frac{|S\cap Y_{\rm meas}| +
+         |S\cap\operatorname{Odd}(S)\cap O|}{2}
+   + |S\cap D_-| \pmod 2.
+
+The numerator counts all local Y factors. Only measured sites in :math:`S`
+absorb an X or Y. In particular, the bare Z at a logical Z target is left
+unprojected in Simmons's Eq. (35). Even a negative input measurement contributes
+no sign there, whereas it does contribute to that input's logical X image.
 
 The packed extraction core uses :math:`O(N^3)` bit work and :math:`O(N^2)`
 stored bits, in addition to the output and exact-angle arithmetic.

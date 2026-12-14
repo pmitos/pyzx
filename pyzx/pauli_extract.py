@@ -4,9 +4,9 @@
 """Pauli-flow circuit extraction following Simmons, arXiv:2109.05654.
 
 Lemma C.2 gives output Pauli strings for the planar rotations. Theorem C.12
-separates those rotations from a residual Clifford map. Here that map is
-reconstructed by projecting its Choi stabilizers, with packed row supports
-and incidence columns. A supplied witness is assumed to be valid focused flow.
+separates those rotations from a residual Clifford map. We use the same
+focused corrections to obtain both, focusing singletons for virtual input
+extensions and free stabilizers. A supplied witness must be valid focused flow.
 Both extraction entry points return a PauliCircuit; elementary-gate synthesis
 is an explicit, optional conversion through PauliCircuit.to_circuit().
 
@@ -194,7 +194,7 @@ def _adjacency(pattern: _ExtractionGraph) -> tuple[dict[Any, int], list[int]]:
     return positions, adjacency
 
 
-def _rotation_supports(
+def _pauli_supports(
     masks: list[int], positions: dict[Any, int], edges: tuple[tuple[Any, Any], ...],
     outputs: list[int], adjacency: list[int],
 ) -> tuple[int, list[tuple[int, int]]]:
@@ -206,7 +206,7 @@ def _rotation_supports(
     width = (n + 7) // 8
     rows = np.empty((n, (len(masks) + 7) // 8), dtype=np.uint8)
     # Transpose with bounded temporary storage. The full transpose stays packed.
-    block_size = 512  # Rotations per block, a multiple of eight.
+    block_size = 512  # Strings per block, a multiple of eight.
     for first in range(0, len(masks), block_size):
         block = masks[first:first + block_size]
         data = b"".join(mask.to_bytes(width, "little") for mask in block)
@@ -222,7 +222,7 @@ def _rotation_supports(
     if not outputs:
         return parities, [(0, 0)] * len(masks)
 
-    # Keep one bit per rotation while computing the two supports on each output.
+    # Keep one bit per string while computing the two supports on each output.
     # X is the output's own membership row, and Z is the XOR of its neighbours.
     z_rows = []
     for i in outputs:
@@ -230,9 +230,9 @@ def _rotation_supports(
         for neighbour in _bits(adjacency[i]):
             z ^= membership[neighbour]
         z_rows.append(z)
-    rotation_bytes = rows.shape[1]
-    z_data = b"".join(z.to_bytes(rotation_bytes, "little") for z in z_rows)
-    z_bytes = np.frombuffer(z_data, dtype=np.uint8).reshape(len(outputs), rotation_bytes)
+    string_bytes = rows.shape[1]
+    z_data = b"".join(z.to_bytes(string_bytes, "little") for z in z_rows)
+    z_bytes = np.frombuffer(z_data, dtype=np.uint8).reshape(len(outputs), string_bytes)
     output_rows = np.stack((rows[outputs], z_bytes))
     output_bits = np.unpackbits(output_rows, axis=2, count=len(masks), bitorder="little")
     packed_supports = np.packbits(output_bits.transpose(2, 0, 1), axis=2, bitorder="little")
@@ -375,20 +375,6 @@ class PauliCircuit:
         return result
 
 
-def _multiply(a: _Row, b: _Row) -> _Row:
-    """Multiply commuting Hermitian packed rows (x,z,negative), exactly."""
-    x, z = a[0] ^ b[0], a[1] ^ b[1]
-    phase = (
-        (a[0] & a[1]).bit_count()
-        + (b[0] & b[1]).bit_count()
-        - (x & z).bit_count()
-        + 2 * (a[1] & b[0]).bit_count()
-    )
-    if phase & 1:
-        raise PauliExtractionError("anticommuting stabilizer row product")
-    return x, z, a[2] ^ b[2] ^ ((phase // 2) & 1)
-
-
 def _flow_layers(pattern: _ExtractionGraph, flow: Flow) -> tuple[tuple[Any, ...], ...]:
     """Check the witness shape and group vertices in output-first order."""
     if isinstance(flow, PackedFlow):
@@ -475,79 +461,85 @@ def _lift_flow(pattern: _ExtractionGraph, flow: Flow) -> Flow:
     return forward, sets
 
 
-def _residual_rows(
-    pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
-) -> list[_Row]:
-    """Project Choi stabilizers into logical X, logical Z and output rows."""
-    g = pattern
-    n, q = len(g.vertices), len(g.inputs)
-    input_wire = {v: j for j, v in enumerate(g.inputs)}
-    rows: list[_Row] = []
-    for v in g.vertices:
-        i = positions[v]
-        x, z = 1 << i, adjacency[i]
-        if v in input_wire:
-            ref = 1 << (n + input_wire[v])
-            rows.extend(((x | ref, z, 0), (0, (1 << i) | ref, 0)))
-        else:
-            rows.append((x, z, 0))
-    physical = (1 << n) - 1
-    xs, zs = [0] * n, [0] * n
-    for j, row in enumerate(rows):
-        for i in _bits(row[0] & physical):
-            xs[i] |= 1 << j
-        for i in _bits(row[1] & physical):
-            zs[i] |= 1 << j
-    active = (1 << len(rows)) - 1
-    for v, measurement in pattern.measurements.items():
-        i = positions[v]
-        bit = 1 << i
-        label = measurement.label
-        anti = (xs[i] ^ zs[i] if label == "Y" else zs[i]) & active
-        if not anti:
-            raise PauliExtractionError(
-                "residual measurement has no pivot; pattern is not an isometry"
-            )
-        pivot_bit = anti & -anti
-        source = rows[pivot_bit.bit_length() - 1]
-        active ^= pivot_bit
-        targets = anti ^ pivot_bit
-        for j in _bits(targets):
-            rows[j] = _multiply(rows[j], source)
-        # The same source is added to all targets: update each incidence
-        # column once with a packed XOR, rather than once per target row.
-        for k in _bits(source[0] & physical):
-            xs[k] ^= targets
-        for k in _bits(source[1] & physical):
-            zs[k] ^= targets
-        # All live rows now commute with the measured Pauli. Their local
-        # factor is I or that Pauli; projection removes it and retains its
-        # signed outcome. Dead row bits in the columns are masked by active.
-        local = (xs[i] | zs[i]) & active
-        negative = int(label != "XY" and measurement.angle == 1)
-        for j in _bits(local):
-            x, z, sign = rows[j]
-            rows[j] = x & ~bit, z & ~bit, sign ^ negative
-        xs[i] = zs[i] = 0
-    rows = [rows[j] for j in _bits(active)]
-    if len(rows) != q + len(g.outputs):
-        raise PauliExtractionError("residual Choi state has an unexpected rank")
-    for col in range(2 * q):
-        component, wire = divmod(col, q)
-        bit = 1 << (n + wire)
-        pivot = next((j for j in range(col, len(rows)) if rows[j][component] & bit), None)
-        if pivot is None:
-            raise PauliExtractionError("residual Clifford is not an isometry")
-        rows[col], rows[pivot] = rows[pivot], rows[col]
-        for j in range(len(rows)):
-            if j != col and rows[j][component] & bit:
-                rows[j] = _multiply(rows[j], rows[col])
+def _free_coordinates(non_inputs: int, corrections: dict[Any, int]) -> int:
+    """Choose unit vectors complementary to the columns of the correction matrix C."""
+    # MC = I, so C has full column rank. The cubic finder uses only pivot
+    # coordinates, leaving exactly |O| - |I| unused coordinates.
+    used = 0
+    for mask in corrections.values():
+        used |= mask
+    if used.bit_count() == len(corrections):
+        return non_inputs & ~used
 
-    return [
-        (sum(1 << j for j, v in enumerate(g.outputs) if x & (1 << positions[v])),
-         sum(1 << j for j, v in enumerate(g.outputs) if z & (1 << positions[v])), negative)
-        for x, z, negative in rows
-    ]
+    # A supplied witness may use more coordinates. Find pivot rows of C
+    # by reducing its packed columns, leaving the witness itself unchanged.
+    basis: dict[int, int] = {}
+    for mask in corrections.values():
+        while mask:
+            pivot = mask & -mask
+            if pivot not in basis:
+                basis[pivot] = mask
+                break
+            mask ^= basis[pivot]
+        if not mask:
+            raise PauliExtractionError("correction sets must be independent")
+    return non_inputs & ~sum(basis)
+
+
+def _tableau_masks(
+    pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
+    corrections: dict[Any, int], y_mask: int,
+) -> list[int]:
+    """Return graph generator sets for logical X, logical Z and free stabilizers."""
+    measured = sum(1 << positions[v] for v in pattern.measurements)
+
+    def focus_singleton(i: int) -> int:
+        # The demand of {i} is its measured neighbours, plus i for a Y
+        # measurement. XOR the corresponding columns of C to cancel it.
+        singleton = 1 << i
+        demand = (adjacency[i] & measured) ^ (singleton & y_mask)
+        result = singleton
+        for j in _bits(demand):
+            result ^= corrections[pattern.vertices[j]]
+        return result
+
+    # Simmons C.3-C.5: the virtual input's initial corrector is {i}.
+    # The original input corrects its own Z, or passes Z straight through
+    # to an output (handled after restricting the strings to the outputs).
+    xs = [focus_singleton(positions[v]) for v in pattern.inputs]
+    zs = [corrections.get(v, 0) for v in pattern.inputs]
+    if len(pattern.inputs) == len(pattern.outputs):
+        return xs + zs
+
+    # On non-inputs focusing is I + CM, the projection onto ker M along
+    # im C. Projecting a complement of im C gives a basis of focused sets.
+    inputs = sum(1 << positions[v] for v in pattern.inputs)
+    non_inputs = ((1 << len(pattern.vertices)) - 1) & ~inputs
+    free = _free_coordinates(non_inputs, corrections)
+    return xs + zs + [focus_singleton(i) for i in _bits(free)]
+
+
+def _extraction_strings(
+    pattern: _ExtractionGraph, positions: dict[Any, int], adjacency: list[int],
+    masks: list[int], y_mask: int,
+) -> list[_Row]:
+    """Compute signed output strings for tableau generators and rotations together."""
+    outputs = [positions[v] for v in pattern.outputs]
+    edge_parities, supports = _pauli_supports(masks, positions, pattern.edges, outputs, adjacency)
+    negative_axes = sum(
+        1 << positions[v] for v, m in pattern.measurements.items()
+        if m.label != "XY" and m.angle == 1
+    )
+    rows = []
+    for j, (s, (x, z)) in enumerate(zip(masks, supports)):
+        # Simmons (33)-(35). On measured sites the local factors are X or Y
+        # exactly on s. A rotation or logical Z target carries a bare Z:
+        # it is outside s and is never absorbed, even for a negative input.
+        y_count = (s & y_mask).bit_count() + (x & z).bit_count()
+        negatives = (s & negative_axes).bit_count()
+        negative = ((edge_parities >> j) + y_count // 2 + negatives) & 1
+        rows.append((x, z, negative))
+    return rows
 
 
 def _hadamard(row: _Row, mask: int) -> _Row:
@@ -600,34 +592,20 @@ def extract_pauli(
         correction_masks = {
             v: sum(1 << positions[w] for w in members)
             for v, members in flow[1].items()
-            if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle
         }
-    output_positions = [positions[v] for v in pattern.outputs]
+    y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
+    tableau_masks = _tableau_masks(pattern, positions, adjacency, correction_masks, y_mask)
     rotation_sources = [v for layer in reversed(layers[1:]) for v in layer
                         if pattern.measurements[v].label == "XY" and pattern.measurements[v].angle]
     rotation_masks = [correction_masks[v] for v in rotation_sources]
-    edge_parities, output_supports = _rotation_supports(
-        rotation_masks, positions, pattern.edges, output_positions, adjacency,
-    )
-    y_mask = sum(1 << positions[v] for v, m in pattern.measurements.items() if m.label == "Y")
-    negative_axes = sum(
-        1 << positions[v]
-        for v, m in pattern.measurements.items()
-        if m.label != "XY" and m.angle == 1
-    )
-    h_mask = sum(1 << q for q in pattern.output_hadamards)
-    rotations: list[tuple[_Row, Fraction, Any]] = []
-    for j, (v, s, (x, z)) in enumerate(zip(rotation_sources, rotation_masks, output_supports)):
-        measurement = pattern.measurements[v]
-        # On measured vertices, focused flow gives e_v XOR (p(v) intersect Y).
-        measured_odd = (1 << positions[v]) ^ (s & y_mask)
-        y_count = (s & measured_odd).bit_count() + (x & z).bit_count()
-        negatives = ((s | measured_odd) & negative_axes).bit_count()
-        # Simmons (33)--(35): induced edges, pairs of Ys, absorbed negatives.
-        negative = ((edge_parities >> j) + y_count // 2 + negatives) & 1
-        rotations.append((_hadamard((x, z, negative), h_mask), _phase(-measurement.angle), v))
-    rows = _residual_rows(pattern, positions, adjacency)
+    strings = _extraction_strings(pattern, positions, adjacency, tableau_masks + rotation_masks, y_mask)
     n, m = len(pattern.inputs), len(pattern.outputs)
+    rows = strings[:n + m]
+    output_wire = {v: j for j, v in enumerate(pattern.outputs)}
+    for q, v in enumerate(pattern.inputs):
+        if v in output_wire:
+            rows[n + q] = (0, 1 << output_wire[v], 0)
+    h_mask = sum(1 << q for q in pattern.output_hadamards)
     for q in pattern.input_hadamards:
         rows[q], rows[n + q] = rows[n + q], rows[q]
     rows = [_hadamard(row, h_mask) for row in rows]
@@ -639,6 +617,10 @@ def extract_pauli(
         clifford = CliffordTableau(matrix)
     except ValueError as exc:
         raise PauliExtractionError(str(exc)) from exc
+    rotations: list[tuple[_Row, Fraction, Any]] = [
+        (_hadamard(row, h_mask), _phase(-pattern.measurements[v].angle), v)
+        for v, row in zip(rotation_sources, strings[n + m:])
+    ]
     for q, angle in enumerate(pattern.output_phases):
         if angle != 0:
             pauli = _hadamard((0, 1 << q, 0), h_mask)

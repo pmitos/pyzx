@@ -17,7 +17,7 @@ from pyzx.flow import PackedFlow, gflow, pauli_flow
 from pyzx.graph.base import BaseGraph
 from pyzx.pauli_extract import (
     PauliCircuit, PauliExtractionError,
-    _rotation_supports, extract_circuit_pauli, extract_pauli,
+    _pauli_supports, extract_circuit_pauli, extract_pauli,
 )
 from pyzx.symbolic import new_var
 from pyzx.tableau import CliffordTableau
@@ -94,6 +94,48 @@ class TestPauliExtract(unittest.TestCase):
                 np.testing.assert_array_equal(result.clifford.matrix, [x_image, [1, 0, 0]])
                 self.assertEqual(result.rotations, ())
                 self.assert_same(graph.to_matrix(), result.to_matrix())
+
+    def test_tableau_uses_focused_input_corrections(self):
+        # p(0) = {1}, p(1) = {3}. Focusing {0} gives {0, 3} and
+        # focusing the unused coordinate {2} gives {1, 2}.
+        graph = open_graph((0, 0, 0, 0), ((0, 1), (0, 2), (1, 3)), (0,), (2, 3))
+        flow = ({0: 0, 1: 0, 2: 1, 3: 1}, {0: {1}, 1: {3}})
+        result = extract_pauli(graph, flow=flow)
+        np.testing.assert_array_equal(result.clifford.matrix, [
+            [0, 1, 1, 0, 0],  # ZX
+            [0, 0, 0, 1, 0],  # IZ from p(0), equivalent to XI on the image
+            [1, 0, 0, 1, 0],  # XZ
+        ])
+        self.assert_same(graph.to_matrix(), result.to_matrix())
+
+    def test_negative_y_in_a_focused_set(self):
+        # The free set {0, 1} absorbs the negative Y measurement at 0.
+        graph = open_graph((Fraction(1, 2), 0), ((0, 1),), (), (1,))
+        result = extract_pauli(graph)
+        np.testing.assert_array_equal(result.clifford.matrix, [[1, 1, 1]])
+        self.assertEqual(result.rotations, ())
+        self.assert_same(graph.to_matrix(), result.to_matrix())
+
+    def test_supplied_witness_using_all_correction_coordinates(self):
+        # M = [[1, 0, 1], [1, 1, 0]]. Both corrections use coordinate 2
+        # and their union covers every output, but ker M still contains 111.
+        graph = open_graph((Fraction(1, 2), Fraction(1, 3), 0, 0, 0),
+                           ((0, 2), (0, 4), (1, 2), (1, 3)), (0, 1), (2, 3, 4))
+        layers = {0: 0, 1: 0, 2: 1, 3: 1, 4: 1}
+        flow = (layers, {0: {2, 3}, 1: {2, 4}})
+        packed = PackedFlow(layers, {0: 0b01100, 1: 0b10100}, tuple(range(5)))
+        with patch("pyzx.pauli_extract.pauli_flow", side_effect=AssertionError("another solve")):
+            result = extract_pauli(graph, flow=flow)
+            self.assertEqual(result, extract_pauli(graph, flow=packed))
+        np.testing.assert_array_equal(result.clifford.matrix, [
+            [1, 1, 0, 1, 0, 1, 1],  # -YXZ from the negative Y input
+            [0, 0, 0, 1, 1, 0, 0],
+            [1, 1, 0, 0, 0, 0, 0],  # +XXI excludes the negative target
+            [1, 0, 1, 0, 0, 0, 0],
+            [1, 1, 1, 0, 0, 0, 0],  # +XXX
+        ])
+        self.assertEqual(result.rotations, (PauliExponential("XX", Fraction(1, 3), 0, 2),))
+        self.assert_same(graph.to_matrix(), result.to_matrix())
 
     def test_random_unbalanced_circuits_and_state_preparations(self):
         rng = random.Random(20261104)
@@ -457,12 +499,12 @@ class TestPauliExtract(unittest.TestCase):
         with self.assertRaisesRegex(PauliExtractionError, "coordinates"):
             extract_pauli(graph, flow=PackedFlow(packed.layers, packed.corrections, (1, 1)))
 
-    def test_batched_rotation_supports_and_edge_parity_across_blocks(self):
+    def test_batched_pauli_supports_and_edge_parity_across_blocks(self):
         vertices = tuple(3 * i + 2 for i in range(73))
         positions = dict(zip(vertices, range(len(vertices))))
         rng = random.Random(315)
         edges = tuple((u, v) for u, v in itertools.combinations(vertices, 2) if rng.random() < 0.08)
-        # The final byte, vertex 72, and the 512-rotation block boundary are all used.
+        # The final byte, vertex 72, and the 512-string block boundary are all used.
         members = [{v for v in vertices if rng.random() < 0.27} for _ in range(1031)]
         masks = [sum(1 << positions[v] for v in subset) for subset in members]
         neighbours = {v: set() for v in vertices}
@@ -472,7 +514,7 @@ class TestPauliExtract(unittest.TestCase):
         adjacency = [sum(1 << positions[u] for u in neighbours[v]) for v in vertices]
         outputs = vertices[::-8]  # Includes the last packed bit and spans two bytes.
         output_positions = [positions[v] for v in outputs]
-        parities, supports = _rotation_supports(masks, positions, edges, output_positions, adjacency)
+        parities, supports = _pauli_supports(masks, positions, edges, output_positions, adjacency)
         expected = [sum(u in subset and v in subset for u, v in edges) % 2 for subset in members]
         self.assertEqual([(parities >> i) & 1 for i in range(len(members))], expected)
         for subset, (x, z) in zip(members, supports, strict=True):
@@ -480,8 +522,8 @@ class TestPauliExtract(unittest.TestCase):
                              [v in subset for v in outputs])
             self.assertEqual([(z >> q) & 1 for q in range(len(outputs))],
                              [len(subset & neighbours[v]) % 2 for v in outputs])
-        self.assertEqual(_rotation_supports([], positions, edges, output_positions, adjacency), (0, []))
-        self.assertEqual(_rotation_supports(masks, positions, (), output_positions, [0] * len(vertices)),
+        self.assertEqual(_pauli_supports([], positions, edges, output_positions, adjacency), (0, []))
+        self.assertEqual(_pauli_supports(masks, positions, (), output_positions, [0] * len(vertices)),
                          (0, [(x, 0) for x, _ in supports]))
 
     def test_domain_errors_and_exact_angles(self):
